@@ -38,6 +38,8 @@ from cctvtools.utils.network import (
     require_binaries,
     run_arping,
 )
+from xml.sax.saxutils import escape as _xml_escape
+from cctvtools.utils.ui import show_warning as _show_warning
 from cctvtools.utils.onvif_client import (
     build_soap_envelope,
     derive_media_service_url,
@@ -932,6 +934,9 @@ def run_rtsp_check(session: SessionState) -> None:
     ips, target_label = select_target_ips(
         session, allow_file=True, prefer_cctv=True, allow_cidr=False
     )
+    if not ips:
+        _show_warning("Tidak ada target IP yang dipilih.")
+        return
     port = prompt_int("Port RTSP target", 1, 65535, default=554)
 
     results: list[RtspProbeResult] = []
@@ -1052,11 +1057,14 @@ def _fetch_camera_utc_time(ip: str, known_xaddrs: str = "") -> tuple[Optional[da
                     if parsed_dt:
                         return parsed_dt, f"HTTP:{port} Date"
         except urllib.error.HTTPError as exc:
-            date_hdr = exc.headers.get("Date") if exc.headers else None
-            if date_hdr:
-                parsed_dt = _parse_rfc_date(date_hdr)
-                if parsed_dt:
-                    return parsed_dt, f"HTTP:{port} Date"
+            try:
+                date_hdr = exc.headers.get("Date") if exc.headers else None
+                if date_hdr:
+                    parsed_dt = _parse_rfc_date(date_hdr)
+                    if parsed_dt:
+                        return parsed_dt, f"HTTP:{port} Date"
+            finally:
+                exc.close()
         except (urllib.error.URLError, TimeoutError, OSError):
             pass
 
@@ -1091,6 +1099,9 @@ def run_ntp_time_audit(session: SessionState) -> None:
     ips, target_label = select_target_ips(
         session, allow_file=True, prefer_cctv=True, allow_cidr=False
     )
+    if not ips:
+        _show_warning("Tidak ada target IP yang dipilih.")
+        return
     host_lookup = build_host_lookup(session)
 
     table = Table(title="Hasil Audit Sinkronisasi Jam Kamera (UTC)", box=box.ROUNDED)
@@ -1200,7 +1211,7 @@ def extract_onvif_uris_for_camera(
             "<trt:GetStreamUri>"
             "<trt:StreamSetup><tt:Stream>RTP-Unicast</tt:Stream>"
             "<tt:Transport><tt:Protocol>RTSP</tt:Protocol></tt:Transport></trt:StreamSetup>"
-            f"<trt:ProfileToken>{prof.token}</trt:ProfileToken>"
+            f"<trt:ProfileToken>{_xml_escape(prof.token)}</trt:ProfileToken>"
             "</trt:GetStreamUri>"
         )
         s_env = build_soap_envelope(stream_body, extra_namespaces=media_ns, username=username, password=password)
@@ -1213,7 +1224,7 @@ def extract_onvif_uris_for_camera(
 
         if idx == 0:
             snap_env = build_soap_envelope(
-                f"<trt:GetSnapshotUri><trt:ProfileToken>{prof.token}</trt:ProfileToken></trt:GetSnapshotUri>",
+                f"<trt:GetSnapshotUri><trt:ProfileToken>{_xml_escape(prof.token)}</trt:ProfileToken></trt:GetSnapshotUri>",
                 extra_namespaces=media_ns,
                 username=username,
                 password=password,

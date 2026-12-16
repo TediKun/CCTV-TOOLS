@@ -210,7 +210,7 @@ def _run_auto_session_analysis(session: SessionState) -> None:
         "Berikan:\n"
         "1. Diagnosis masalah utama (jaringan, fisik kabel, RTSP/ONVIF, jam/NTP, atau keamanan)\n"
         "2. Urutan langkah perbaikan praktis di lapangan\n"
-        "3. Modul cctvtools (nomor 1-21) apa yang sebaiknya dijalankan berikutnya untuk konfirmasi\n\n"
+        "3. Modul cctvtools (nomor 1-30) apa yang sebaiknya dijalankan berikutnya untuk konfirmasi\n\n"
         f"{ctx}"
     )
     _ask_gemini_and_display(

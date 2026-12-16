@@ -984,5 +984,129 @@ class LanMonitorAndLabGatewayTests(unittest.TestCase):
         self.assertEqual(mock_watch.call_args.kwargs["target_cidr"], "192.168.3.0/24")
 
 
+    def test_mdns_qu_bit_and_thread_safe_ptr_resolver(self) -> None:
+        import socket
+        import struct
+
+        # Default build_mdns_query harus set QU=0x8001 (RFC 6762 unicast-response)
+        pkt_qu = network.build_mdns_query(["_onvif._udp.local"], qtype=12)
+        qclass_qu = struct.unpack_from("!H", pkt_qu, len(pkt_qu) - 2)[0]
+        self.assertEqual(qclass_qu, 0x8001)
+
+        # unicast_response=False harus menghasilkan QCLASS 0x0001
+        pkt_qm = network.build_mdns_query(["_onvif._udp.local"], qtype=12, unicast_response=False)
+        qclass_qm = struct.unpack_from("!H", pkt_qm, len(pkt_qm) - 2)[0]
+        self.assertEqual(qclass_qm, 0x0001)
+
+        prev_timeout = socket.getdefaulttimeout()
+        with tempfile.TemporaryDirectory() as tmpdir:
+            hosts_f = Path(tmpdir) / "hosts"
+            hosts_f.write_text("192.168.10.22 nvr-utama.lan nvr-utama\n", encoding="utf-8")
+            resolv_f = Path(tmpdir) / "resolv.conf"
+            resolv_f.write_text("nameserver 192.168.10.1\n", encoding="utf-8")
+
+            self.assertEqual(
+                network.resolve_local_ptr(
+                    "192.168.10.22",
+                    hosts_path=str(hosts_f),
+                    resolv_path=str(resolv_f),
+                ),
+                "nvr-utama.lan",
+            )
+
+            captured_tx: dict[str, bytes] = {}
+            target_wire = b"\x07cam-gw1\x03lan\x00"
+
+            class _FakePtrSocket:
+                def settimeout(self, _val: float) -> None:
+                    return None
+
+                def sendto(self, data: bytes, _addr: object) -> int:
+                    captured_tx["id"] = data[:2]
+                    return len(data)
+
+                def recvfrom(self, _bufsize: int) -> tuple[bytes, tuple[str, int]]:
+                    resp = (
+                        captured_tx["id"]
+                        + b"\x81\x80\x00\x00\x00\x01\x00\x00\x00\x00"
+                        + b"\x0250\x0210\x03168\x03192\x07in-addr\x04arpa\x00"
+                        + b"\x00\x0c\x00\x01\x00\x00\x00\x3c"
+                        + struct.pack("!H", len(target_wire))
+                        + target_wire
+                    )
+                    return resp, ("192.168.10.1", 53)
+
+                def close(self) -> None:
+                    return None
+
+            with mock.patch.object(network.socket, "socket", return_value=_FakePtrSocket()):
+                resolved = network.resolve_local_ptr(
+                    "192.168.10.50",
+                    hosts_path=str(hosts_f),
+                    resolv_path=str(resolv_f),
+                )
+            self.assertEqual(resolved, "cam-gw1.lan")
+        self.assertEqual(socket.getdefaulttimeout(), prev_timeout)
+
+    def test_lab_gateway_tc_update_without_duplicate_filters_and_nft_dedup(self) -> None:
+        tc_filter_out = (
+            "filter parent 1: protocol ip pref 1 u32\n"
+            "filter parent 1: protocol ip pref 1 u32 fh 800::800 order 2048 key ht 800 bkt 0 flowid 1:12 not_in_hw\n"
+            "  match c0a80a37/ffffffff at 16\n"
+        )
+        with mock.patch.object(
+            lab_gateway.subprocess,
+            "run",
+            return_value=mock.Mock(returncode=0, stdout=tc_filter_out, stderr=""),
+        ):
+            self.assertEqual(lab_gateway._find_existing_tc_minor("enp3s0", "192.168.10.55"), 12)
+            self.assertIsNone(lab_gateway._find_existing_tc_minor("enp3s0", "192.168.10.99"))
+
+        update_cmds = lab_gateway.build_tc_ratelimit_cmds(
+            "enp3s0",
+            "192.168.10.55",
+            rate_kbps=1500,
+            class_minor=12,
+            has_htb_root=True,
+            add_filters=False,
+        )
+        self.assertEqual(len(update_cmds), 2)
+        self.assertEqual(update_cmds[0][1], "class")
+        self.assertEqual(update_cmds[1][1], "qdisc")
+
+        with mock.patch.object(
+            lab_gateway.subprocess,
+            "run",
+            return_value=mock.Mock(
+                returncode=0,
+                stdout='table inet cctvtools_lab {\n  ip saddr 192.168.10.55 drop comment "cctvtools_lab_192.168.10.55"\n}\n',
+                stderr="",
+            ),
+        ):
+            self.assertTrue(lab_gateway._has_nft_isolation_rule("192.168.10.55"))
+            self.assertFalse(lab_gateway._has_nft_isolation_rule("192.168.10.56"))
+
+    def test_http_error_closed_in_gemini_and_onvif(self) -> None:
+        import io
+        import urllib.error
+        from cctvtools.utils import gemini_client
+
+        err = urllib.error.HTTPError(
+            "https://generativelanguage.googleapis.com/test",
+            403,
+            "Forbidden",
+            hdrs=None,
+            fp=io.BytesIO(b"quota exceeded"),
+        )
+        close_spy = mock.Mock(wraps=err.close)
+        err.close = close_spy  # type: ignore[method-assign]
+
+        with mock.patch.object(gemini_client, "_call_single_gemini_key", side_effect=err):
+            ok, msg = gemini_client.test_single_gemini_key("AIzaDummyKeyForTest123")
+        self.assertFalse(ok)
+        self.assertIn("403", msg)
+        close_spy.assert_called_once()
+
+
 if __name__ == "__main__":
     unittest.main()

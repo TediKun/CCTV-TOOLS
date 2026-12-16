@@ -30,6 +30,7 @@ from cctvtools.utils.network import (
     query_netbios_name,
     read_arp_neighbors,
     require_binaries,
+    resolve_local_ptr,
     run_arping,
     select_subnet_target,
 )
@@ -222,6 +223,10 @@ def discover_mdns_hosts(
     sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM, socket.IPPROTO_UDP)
     try:
         sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        try:
+            sock.bind(("0.0.0.0", 0))
+        except OSError:
+            return meta_by_ip
         if local_ip:
             try:
                 sock.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_IF, socket.inet_aton(local_ip))
@@ -240,7 +245,7 @@ def discover_mdns_hosts(
 
         # Pecah query per batch kecil agar tetap di bawah MTU Ethernet
         for i in range(0, len(query_names), 8):
-            pkt = build_mdns_query(query_names[i : i + 8], qtype=12)
+            pkt = build_mdns_query(query_names[i : i + 8], qtype=12, unicast_response=True)
             try:
                 sock.sendto(pkt, (MDNS_MULTICAST_IP, MDNS_PORT))
             except OSError:
@@ -312,16 +317,8 @@ def discover_mdns_hosts(
 
 
 def _reverse_dns_ptr(ip: str) -> str:
-    """Resolve PTR DNS lokal secara singkat bila tersedia."""
-    old_timeout = socket.getdefaulttimeout()
-    socket.setdefaulttimeout(0.4)
-    try:
-        host, _, _ = socket.gethostbyaddr(ip)
-        return host.strip()
-    except OSError:
-        return ""
-    finally:
-        socket.setdefaulttimeout(old_timeout)
+    """Resolve PTR DNS lokal secara thread-safe bila tersedia."""
+    return resolve_local_ptr(ip, timeout=0.4)
 
 
 def _discover_subnet_hosts(
@@ -397,8 +394,14 @@ def _enrich_lan_host(
         hint_parts.append("mDNS:" + ",".join(mdns_meta.services[:3]))
     if mdns_meta.txt_hints:
         hint_parts.append(mdns_meta.txt_hints[0])
-    if hint_parts and not host.device_hint:
-        host.device_hint = " | ".join(hint_parts)
+    if hint_parts:
+        joined_hints = " | ".join(hint_parts)
+        if not host.device_hint:
+            host.device_hint = joined_hints
+        elif host.hostname and host.device_hint.strip() == host.hostname.strip():
+            host.device_hint = joined_hints
+        elif joined_hints not in host.device_hint:
+            host.device_hint = f"{host.device_hint} | {joined_hints}"
 
     category = guess_device_category(
         vendor=host.vendor,
@@ -655,7 +658,10 @@ def run_live_lan_watcher(
         with Live(_render_watcher_table(tracked, target_subnet, cycle, interval), console=console, refresh_per_second=2) as live:
             while True:
                 cycle += 1
-                hosts = _discover_subnet_hosts(target_subnet, is_local=is_local, iface_name=iface_name)
+                try:
+                    hosts = _discover_subnet_hosts(target_subnet, is_local=is_local, iface_name=iface_name)
+                except NmapExecutionError:
+                    hosts = []
                 # Lengkapi hostname NetBIOS sekali saja untuk IP yang baru terlihat
                 new_ips = [h for h in hosts if h.ip not in cached_names]
                 if new_ips:
@@ -822,25 +828,21 @@ def _run_passive_arp_guard(session: SessionState, iface_name: str) -> None:
 
     monitor = ArpGuardMonitor(gateway_ip=gw_ip, initial_bindings=initial)
 
+    mode_label = "Sniffer Pasif Scapy"
+    sniffer: object = None
     try:
         from scapy.all import ARP, AsyncSniffer  # type: ignore
-    except ImportError:
-        show_warning("Scapy tidak tersedia; menggunakan mode polling 'ip neigh' tiap 2 detik.")
-        _poll_arp_guard_loop(monitor, iface_name, session.non_interactive)
-        return
 
-    def handle_arp(pkt: object) -> None:
-        if not pkt.haslayer(ARP):
-            return
-        arp_layer = pkt[ARP]
-        op = int(getattr(arp_layer, "op", 0) or 0)
-        src_ip = str(getattr(arp_layer, "psrc", "") or "")
-        src_mac = str(getattr(arp_layer, "hwsrc", "") or "")
-        monitor.process_arp_event(op=op, src_ip=src_ip, src_mac=src_mac)
+        def handle_arp(pkt: object) -> None:
+            if not pkt.haslayer(ARP):
+                return
+            arp_layer = pkt[ARP]
+            op = int(getattr(arp_layer, "op", 0) or 0)
+            src_ip = str(getattr(arp_layer, "psrc", "") or "")
+            src_mac = str(getattr(arp_layer, "hwsrc", "") or "")
+            monitor.process_arp_event(op=op, src_ip=src_ip, src_mac=src_mac)
 
-    sniffer = AsyncSniffer(iface=iface_name, filter="arp", prn=handle_arp, store=False)
-    mode_label = "Sniffer Pasif Scapy"
-    try:
+        sniffer = AsyncSniffer(iface=iface_name, filter="arp", prn=handle_arp, store=False)
         sniffer.start()
         with Live(_render_arp_guard_view(monitor, iface_name, mode_label), console=console, refresh_per_second=2) as live:
             loops = 0
@@ -850,13 +852,18 @@ def _run_passive_arp_guard(session: SessionState, iface_name: str) -> None:
                 live.update(_render_arp_guard_view(monitor, iface_name, mode_label))
                 if session.non_interactive and loops >= 5:
                     break
+    except ImportError:
+        mode_label = "Polling Neighbor"
+        show_warning("Scapy tidak tersedia; menggunakan mode polling 'ip neigh' tiap 2 detik.")
+        _poll_arp_guard_loop(monitor, iface_name, session.non_interactive)
     except KeyboardInterrupt:
         pass
     except Exception as exc:
+        mode_label = "Polling Neighbor"
         show_warning(f"Sniffer raw tidak tersedia ({exc}); beralih ke polling tabel neighbor.")
         _poll_arp_guard_loop(monitor, iface_name, session.non_interactive)
     finally:
-        if getattr(sniffer, "running", False):
+        if sniffer is not None and getattr(sniffer, "running", False):
             try:
                 sniffer.stop()
             except Exception:
@@ -973,7 +980,11 @@ def run_arp_guard(session: SessionState, iface_name: Optional[str] = None) -> No
                 show_error(str(exc))
                 continue
 
-            res = subprocess.run(cmd, capture_output=True, text=True, check=False, timeout=5)
+            try:
+                res = subprocess.run(cmd, capture_output=True, text=True, check=False, timeout=5)
+            except (OSError, subprocess.TimeoutExpired) as exc:
+                show_error(f"Gagal menjalankan perintah ip neigh: {exc}")
+                continue
             if res.returncode == 0:
                 norm_mac = normalize_mac(raw_mac)
                 entry = (iface.name, ip_val, norm_mac)

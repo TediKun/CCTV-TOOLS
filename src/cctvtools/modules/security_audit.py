@@ -18,6 +18,8 @@ from cctvtools.utils.nmap_parser import (
     parse_upnp_info,
     run_nmap_xml,
 )
+from xml.sax.saxutils import escape as _xml_escape
+from cctvtools.utils.ui import show_warning as _show_warning
 from cctvtools.utils.onvif_client import (
     build_soap_envelope,
     derive_media_service_url,
@@ -160,7 +162,7 @@ def _extract_onvif_stream_uris_noauth(
         "<trt:GetStreamUri>"
         "<trt:StreamSetup><tt:Stream>RTP-Unicast</tt:Stream>"
         "<tt:Transport><tt:Protocol>RTSP</tt:Protocol></tt:Transport></trt:StreamSetup>"
-        f"<trt:ProfileToken>{tokens[0]}</trt:ProfileToken>"
+        f"<trt:ProfileToken>{_xml_escape(tokens[0])}</trt:ProfileToken>"
         "</trt:GetStreamUri>",
         extra_namespaces=(
             'xmlns:trt="http://www.onvif.org/ver10/media/wsdl" '
@@ -236,6 +238,9 @@ def run_rtsp_onvif_auth_audit(session: SessionState) -> None:
     ips, target_label = select_target_ips(
         session, allow_file=True, prefer_cctv=True, allow_cidr=False
     )
+    if not ips:
+        _show_warning("Tidak ada target IP yang dipilih.")
+        return
     host_lookup = build_host_lookup(session)
 
     rows: list[list[str]] = []

@@ -147,6 +147,7 @@ def build_tc_ratelimit_cmds(
     rate_kbps: int,
     class_minor: int = 10,
     has_htb_root: bool = False,
+    add_filters: bool = True,
 ) -> list[list[str]]:
     """Bangun rangkaian perintah 'tc' HTB untuk membatasi bandwidth IP lab pada interface."""
     if not iface or iface.strip() == "lo":
@@ -194,81 +195,108 @@ def build_tc_ratelimit_cmds(
                 "perturb",
                 "10",
             ],
-            [
-                "tc",
-                "filter",
-                "add",
-                "dev",
-                iface,
-                "protocol",
-                "ip",
-                "parent",
-                "1:",
-                "prio",
-                "1",
-                "u32",
-                "match",
-                "ip",
-                "dst",
-                f"{ip_str}/32",
-                "flowid",
-                f"1:{class_minor}",
-            ],
-            [
-                "tc",
-                "filter",
-                "add",
-                "dev",
-                iface,
-                "protocol",
-                "ip",
-                "parent",
-                "1:",
-                "prio",
-                "1",
-                "u32",
-                "match",
-                "ip",
-                "src",
-                f"{ip_str}/32",
-                "flowid",
-                f"1:{class_minor}",
-            ],
         ]
     )
+    if add_filters:
+        cmds.extend(
+            [
+                [
+                    "tc",
+                    "filter",
+                    "add",
+                    "dev",
+                    iface,
+                    "protocol",
+                    "ip",
+                    "parent",
+                    "1:",
+                    "prio",
+                    "1",
+                    "u32",
+                    "match",
+                    "ip",
+                    "dst",
+                    f"{ip_str}/32",
+                    "flowid",
+                    f"1:{class_minor}",
+                ],
+                [
+                    "tc",
+                    "filter",
+                    "add",
+                    "dev",
+                    iface,
+                    "protocol",
+                    "ip",
+                    "parent",
+                    "1:",
+                    "prio",
+                    "1",
+                    "u32",
+                    "match",
+                    "ip",
+                    "src",
+                    f"{ip_str}/32",
+                    "flowid",
+                    f"1:{class_minor}",
+                ],
+            ]
+        )
     return cmds
+
+
+def _run_capture(cmd: list[str], timeout: float = 4.0) -> Optional[subprocess.CompletedProcess[str]]:
+    """Jalankan subprocess aman dengan penanganan timeout dan OS error."""
+    try:
+        return subprocess.run(cmd, capture_output=True, text=True, check=False, timeout=timeout)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
 
 
 def _has_tc_htb_root(iface: str) -> bool:
     """Cek apakah interface sudah memiliki root qdisc htb handle 1:."""
+    res = _run_capture(["tc", "qdisc", "show", "dev", iface], timeout=3.0)
+    return bool(res and "qdisc htb 1:" in res.stdout)
+
+
+def _find_existing_tc_minor(iface: str, ip_str: str) -> Optional[int]:
+    """Cari minor class ID yang sudah terpasang untuk IP tertentu di 'tc filter show'."""
     try:
-        res = subprocess.run(
-            ["tc", "qdisc", "show", "dev", iface],
-            capture_output=True,
-            text=True,
-            check=False,
-            timeout=3,
-        )
-        return "qdisc htb 1:" in res.stdout
-    except (OSError, subprocess.TimeoutExpired):
+        norm_ip = str(ipaddress.IPv4Address(ip_str.strip()))
+    except ValueError:
+        return None
+    hex_ip = "".join(f"{int(o):02x}" for o in norm_ip.split("."))
+    res = _run_capture(["tc", "filter", "show", "dev", iface], timeout=3.0)
+    if res is None or not res.stdout:
+        return None
+
+    current_minor: Optional[int] = None
+    for raw_line in res.stdout.splitlines():
+        stripped = raw_line.strip()
+        if stripped.startswith("filter "):
+            m = re.search(r"\bflowid\s+1:(\d+)\b", stripped)
+            current_minor = int(m.group(1)) if m else None
+        if current_minor is not None and f"match {hex_ip}/ffffffff" in stripped.lower():
+            return current_minor
+    return None
+
+
+def _has_nft_isolation_rule(ip_str: str) -> bool:
+    """Cek apakah IP sudah memiliki aturan drop pada tabel inet cctvtools_lab."""
+    res = _run_capture(["nft", "list", "table", "inet", NFT_LAB_TABLE], timeout=3.0)
+    if res is None or res.returncode != 0:
         return False
+    out = res.stdout or ""
+    return f"cctvtools_lab_{ip_str}" in out or f"ip saddr {ip_str} drop" in out
 
 
 def _next_tc_minor(iface: str) -> int:
     """Cari minor class ID berikutnya yang belum terpakai di 'tc class show'."""
     used: set[int] = set()
-    try:
-        res = subprocess.run(
-            ["tc", "class", "show", "dev", iface],
-            capture_output=True,
-            text=True,
-            check=False,
-            timeout=3,
-        )
+    res = _run_capture(["tc", "class", "show", "dev", iface], timeout=3.0)
+    if res is not None:
         for m in re.finditer(r"\bclass\s+htb\s+1:(\d+)\b", res.stdout):
             used.add(int(m.group(1)))
-    except (OSError, subprocess.TimeoutExpired):
-        pass
     for cand in range(10, 999):
         if cand not in used:
             return cand
@@ -352,35 +380,21 @@ def _show_active_rules(iface_name: Optional[str]) -> None:
     if shutil.which("nft") is None:
         console.print("[dim]Binary 'nft' belum terpasang (sudo pacman -S nftables).[/dim]")
     else:
-        res = subprocess.run(
-            ["nft", "list", "table", "inet", NFT_LAB_TABLE],
-            capture_output=True,
-            text=True,
-            check=False,
-            timeout=4,
-        )
-        if res.returncode == 0 and res.stdout.strip():
+        res = _run_capture(["nft", "list", "table", "inet", NFT_LAB_TABLE], timeout=4.0)
+        if res is None:
+            console.print("[yellow]Gagal membaca aturan nftables (timeout atau izin ditolak).[/yellow]")
+        elif res.returncode == 0 and res.stdout.strip():
             console.print(Panel(res.stdout.strip(), border_style="yellow", box=box.ROUNDED))
         else:
             console.print(f"[dim]Tidak ada tabel 'inet {NFT_LAB_TABLE}' aktif.[/dim]")
 
     if iface_name and shutil.which("tc"):
         console.print(f"\n[bold cyan]Aturan QoS Bandwidth (tc pada {iface_name}):[/bold cyan]")
-        res_q = subprocess.run(
-            ["tc", "class", "show", "dev", iface_name],
-            capture_output=True,
-            text=True,
-            check=False,
-            timeout=4,
+        res_q = _run_capture(["tc", "class", "show", "dev", iface_name], timeout=4.0)
+        res_f = _run_capture(["tc", "filter", "show", "dev", iface_name], timeout=4.0)
+        combined = "\n".join(
+            x.stdout.strip() for x in (res_q, res_f) if x is not None and x.stdout.strip()
         )
-        res_f = subprocess.run(
-            ["tc", "filter", "show", "dev", iface_name],
-            capture_output=True,
-            text=True,
-            check=False,
-            timeout=4,
-        )
-        combined = "\n".join(x.strip() for x in (res_q.stdout, res_f.stdout) if x.strip())
         if combined:
             console.print(Panel(combined, border_style="yellow", box=box.ROUNDED))
         else:
@@ -460,7 +474,8 @@ def run_module(session: SessionState) -> None:
             raw_ip = prompt_text("Masukkan IP klien/kamera lab (contoh: 192.168.10.50)")
             rate_kbps = prompt_int("Batas bandwidth (kbps, contoh 512 atau 2000)", 8, 1_000_000, default=1000)
             has_root = _has_tc_htb_root(iface.name)
-            minor = _next_tc_minor(iface.name) if has_root else 10
+            existing_minor = _find_existing_tc_minor(iface.name, raw_ip) if has_root else None
+            minor = existing_minor if existing_minor is not None else (_next_tc_minor(iface.name) if has_root else 10)
             try:
                 cmds = build_tc_ratelimit_cmds(
                     iface=iface.name,
@@ -468,6 +483,7 @@ def run_module(session: SessionState) -> None:
                     rate_kbps=rate_kbps,
                     class_minor=minor,
                     has_htb_root=has_root,
+                    add_filters=existing_minor is None,
                 )
             except ValueError as exc:
                 show_error(str(exc))
@@ -476,8 +492,9 @@ def run_module(session: SessionState) -> None:
             ok, err = _run_commands(cmds)
             if ok:
                 session.active_lab_tc_ifaces.add(iface.name)
+                verb = "diperbarui" if existing_minor is not None else "dipasang"
                 show_success(
-                    f"Batas bandwidth {rate_kbps} kbps dipasang untuk {raw_ip.strip()} di {iface.name} (class 1:{minor})."
+                    f"Batas bandwidth {rate_kbps} kbps {verb} untuk {raw_ip.strip()} di {iface.name} (class 1:{minor})."
                 )
             else:
                 show_error(err)
@@ -486,9 +503,14 @@ def run_module(session: SessionState) -> None:
                 continue
             raw_ip = prompt_text("Masukkan IP klien lab yang ingin diisolasi di forwarding gateway")
             try:
-                cmds = build_nft_isolation_cmds(raw_ip)
+                norm_ip = str(ipaddress.IPv4Address(raw_ip.strip()))
+                cmds = build_nft_isolation_cmds(norm_ip)
             except ValueError:
                 show_error("Format alamat IPv4 tidak valid.")
+                continue
+
+            if _has_nft_isolation_rule(norm_ip):
+                show_warning(f"IP {norm_ip} sudah memiliki aturan isolasi di tabel inet {NFT_LAB_TABLE}.")
                 continue
 
             if read_ip_forward_state() != "1":
@@ -498,7 +520,7 @@ def run_module(session: SessionState) -> None:
             if ok:
                 session.lab_nft_active = True
                 show_success(
-                    f"Aturan isolasi forwarding (inet {NFT_LAB_TABLE}) ditambahkan untuk {raw_ip.strip()}."
+                    f"Aturan isolasi forwarding (inet {NFT_LAB_TABLE}) ditambahkan untuk {norm_ip}."
                 )
             else:
                 show_error(err)

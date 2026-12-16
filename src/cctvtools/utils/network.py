@@ -1050,14 +1050,95 @@ def _encode_dns_name(name: str) -> bytes:
     return bytes(out)
 
 
-def build_mdns_query(names: list[str], qtype: int = 12, tx_id: int = 0) -> bytes:
-    """Bangun paket query DNS/mDNS (default PTR=12 untuk UDP port 5353)."""
-    header = struct.pack("!HHHHHH", tx_id & 0xFFFF, 0x0000, len(names), 0, 0, 0)
+def build_mdns_query(
+    names: list[str],
+    qtype: int = 12,
+    tx_id: int = 0,
+    unicast_response: bool = True,
+    flags: int = 0x0000,
+) -> bytes:
+    """Bangun paket query DNS/mDNS (default PTR=12 untuk UDP port 5353, bit QU=0x8001)."""
+    qclass = 0x8001 if unicast_response else 0x0001
+    header = struct.pack("!HHHHHH", tx_id & 0xFFFF, flags & 0xFFFF, len(names), 0, 0, 0)
     body = bytearray()
     for name in names:
         body.extend(_encode_dns_name(name))
-        body.extend(struct.pack("!HH", qtype, 0x0001))
+        body.extend(struct.pack("!HH", qtype, qclass))
     return header + bytes(body)
+
+
+def resolve_local_ptr(
+    ip: str,
+    timeout: float = 0.4,
+    hosts_path: str = "/etc/hosts",
+    resolv_path: str = "/etc/resolv.conf",
+) -> str:
+    """Resolve PTR DNS lokal secara thread-safe (/etc/hosts lalu query UDP port 53)."""
+    clean_ip = ip.strip()
+    parts = clean_ip.split(".")
+    if len(parts) != 4 or not all(p.isdigit() and 0 <= int(p) <= 255 for p in parts):
+        return ""
+
+    try:
+        with open(hosts_path, encoding="utf-8", errors="ignore") as fh:
+            for line in fh:
+                raw = line.split("#", 1)[0].strip()
+                if not raw:
+                    continue
+                tokens = raw.split()
+                if len(tokens) >= 2 and tokens[0] == clean_ip:
+                    return tokens[1].strip(".")
+    except OSError:
+        pass
+
+    nameservers: list[str] = []
+    try:
+        with open(resolv_path, encoding="utf-8", errors="ignore") as fh:
+            for line in fh:
+                raw = line.split("#", 1)[0].strip()
+                tokens = raw.split()
+                if len(tokens) >= 2 and tokens[0].lower() == "nameserver":
+                    ns = tokens[1]
+                    if ns not in nameservers:
+                        nameservers.append(ns)
+    except OSError:
+        return ""
+
+    if not nameservers:
+        return ""
+
+    ptr_name = ".".join(reversed(parts)) + ".in-addr.arpa"
+    tx_id = (sum(int(p) << (8 * i) for i, p in enumerate(parts)) ^ 0x5A5A) & 0xFFFF
+    pkt = build_mdns_query(
+        [ptr_name],
+        qtype=12,
+        tx_id=tx_id,
+        unicast_response=False,
+        flags=0x0100,
+    )
+
+    for ns in nameservers[:2]:
+        family = socket.AF_INET6 if ":" in ns else socket.AF_INET
+        sock = socket.socket(family, socket.SOCK_DGRAM)
+        try:
+            sock.settimeout(timeout)
+            sock.sendto(pkt, (ns, 53))
+            resp, _ = sock.recvfrom(2048)
+            if len(resp) < 12:
+                continue
+            rx_id = struct.unpack_from("!H", resp, 0)[0]
+            if rx_id != tx_id:
+                continue
+            parsed = parse_dns_response_packet(resp)
+            if parsed["PTR"]:
+                target = parsed["PTR"][0].get("target", "").strip(".")
+                if target:
+                    return target
+        except OSError:
+            continue
+        finally:
+            sock.close()
+    return ""
 
 
 def parse_dns_response_packet(packet: bytes) -> dict[str, list[dict[str, str]]]:

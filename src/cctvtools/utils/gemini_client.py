@@ -239,18 +239,21 @@ def generate_gemini_text(
                 session.gemini_key_index = idx
             return text, f"{masked} ({source})", active_model
         except urllib.error.HTTPError as exc:
-            err_body = ""
             try:
-                err_body = exc.read(4096).decode("utf-8", errors="ignore")
-            except Exception:
-                pass
-            if exc.code in (400, 401, 403, 429):
-                errors.append(f"{masked}: HTTP {exc.code} (limit/invalid)")
-                continue
-            if exc.code >= 500:
-                errors.append(f"{masked}: Server Gemini error HTTP {exc.code}")
-                continue
-            errors.append(f"{masked}: HTTP {exc.code} {err_body[:120]}")
+                err_body = ""
+                try:
+                    err_body = exc.read(4096).decode("utf-8", errors="ignore")
+                except Exception:
+                    pass
+                if exc.code in (400, 401, 403, 429):
+                    errors.append(f"{masked}: HTTP {exc.code} (limit/invalid)")
+                    continue
+                if exc.code >= 500:
+                    errors.append(f"{masked}: Server Gemini error HTTP {exc.code}")
+                    continue
+                errors.append(f"{masked}: HTTP {exc.code} {err_body[:120]}")
+            finally:
+                exc.close()
         except (urllib.error.URLError, TimeoutError, OSError) as exc:
             # Kegagalan jaringan/offline: hentikan segera tanpa membuang percobaan ke key lain
             raise GeminiError(
@@ -277,7 +280,10 @@ def test_single_gemini_key(api_key: str, model: Optional[str] = None) -> tuple[b
         )
         return True, f"Aktif ({active_model}: {reply[:30]})"
     except urllib.error.HTTPError as exc:
-        return False, f"HTTP {exc.code} (key tidak valid atau limit habis)"
+        try:
+            return False, f"HTTP {exc.code} (key tidak valid atau limit habis)"
+        finally:
+            exc.close()
     except (urllib.error.URLError, TimeoutError, OSError) as exc:
         return False, f"Koneksi gagal / offline ({exc})"
     except Exception as exc:  # noqa: BLE001

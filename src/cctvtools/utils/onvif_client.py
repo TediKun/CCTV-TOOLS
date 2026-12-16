@@ -104,8 +104,11 @@ def post_onvif_soap(
         with open_fn(req, timeout=timeout) as resp:
             return resp.status, resp.read(131072).decode("utf-8", errors="ignore")
     except urllib.error.HTTPError as exc:
-        body = exc.read(16384).decode("utf-8", errors="ignore")
-        return exc.code, body
+        try:
+            body = exc.read(16384).decode("utf-8", errors="ignore")
+            return exc.code, body
+        finally:
+            exc.close()
     except (urllib.error.URLError, TimeoutError, OSError) as exc:
         return None, str(exc)
 

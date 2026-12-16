@@ -688,9 +688,11 @@ def run_ip_plan_builder(session: SessionState) -> None:
             show_warning(f"Input pengecualian diabaikan ({exc}).")
 
     topo = get_network_topology()
-    default_gw = topo.default_gateway or str(list(net.hosts())[0])
+    hosts = list(net.hosts())
+    fallback_host = str(hosts[0]) if hosts else str(net.network_address)
+    default_gw = topo.default_gateway or fallback_host
     gw_input = prompt_text("IP Gateway untuk dicantumkan pada rencana", default=default_gw)
-    default_start = str(list(net.hosts())[min(9, max(0, len(list(net.hosts())) - 1))])
+    default_start = str(hosts[min(9, len(hosts) - 1)]) if hosts else str(net.network_address)
     start_ip = prompt_text("Mulai alokasi dari IP", default=default_start)
     try:
         if ipaddress.IPv4Address(start_ip) not in net:
