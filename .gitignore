@@ -38,3 +38,8 @@ snapshot_*.jpg
 *~
 .DS_Store
 Thumbs.db
+
+# Biner analisis / artefak lokal (jangan ikut ter-push)
+netcut/
+*.apk
+*.exe

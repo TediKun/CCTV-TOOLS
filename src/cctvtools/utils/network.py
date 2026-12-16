@@ -6,6 +6,8 @@ import ipaddress
 import json
 import re
 import shutil
+import socket
+import struct
 import subprocess
 from dataclasses import dataclass, field
 from functools import lru_cache
@@ -31,6 +33,61 @@ ARCH_DEPENDENCIES: dict[str, str] = {
 OPTIONAL_ARCH_DEPENDENCIES: dict[str, str] = {
     "ffprobe": "ffmpeg",
     "ffmpeg": "ffmpeg",
+    "traceroute": "traceroute",
+    "iperf3": "iperf3",
+    "nft": "nftables",
+}
+
+SYSTEM_OUI_CANDIDATE_PATHS: tuple[Path, ...] = (
+    Path("/usr/share/nmap/nmap-mac-prefixes"),
+    Path("/usr/share/hwdata/oui.txt"),
+    Path("/usr/share/ieee-data/oui.txt"),
+    Path("/usr/share/arp-scan/ieee-oui.txt"),
+)
+
+# Fallback ringkas OUI perangkat consumer/jaringan umum saat file OUI sistem tidak tersedia.
+COMMON_CONSUMER_OUI_PREFIXES: dict[str, str] = {
+    "00:50:56": "VMware",
+    "00:0C:29": "VMware",
+    "08:00:27": "VirtualBox",
+    "52:54:00": "QEMU / KVM",
+    "B8:27:EB": "Raspberry Pi",
+    "DC:A6:32": "Raspberry Pi",
+    "E4:5F:01": "Raspberry Pi",
+    "28:CD:C1": "Raspberry Pi",
+    "24:0A:C4": "Espressif (IoT/ESP32)",
+    "30:AE:A4": "Espressif (IoT/ESP32)",
+    "A4:CF:12": "Espressif (IoT/ESP32)",
+    "00:1B:63": "Apple",
+    "3C:15:C2": "Apple",
+    "A4:83:E7": "Apple",
+    "F0:18:98": "Apple",
+    "28:6A:BA": "Apple",
+    "00:1A:11": "Google",
+    "54:60:09": "Google",
+    "F4:F5:D8": "Google",
+    "00:16:32": "Samsung",
+    "34:23:BA": "Samsung",
+    "8C:77:12": "Samsung",
+    "64:B4:73": "Xiaomi",
+    "78:11:DC": "Xiaomi",
+    "28:6C:07": "Xiaomi",
+    "00:1E:58": "D-Link",
+    "18:D6:C7": "TP-Link",
+    "50:D4:F7": "TP-Link",
+    "C0:25:E9": "TP-Link",
+    "00:0C:42": "MikroTik",
+    "4C:5E:0C": "MikroTik",
+    "D4:CA:6D": "MikroTik",
+    "00:27:22": "Ubiquiti",
+    "24:A4:3C": "Ubiquiti",
+    "74:83:C2": "Ubiquiti",
+    "80:2A:A8": "Ubiquiti",
+    "F0:9F:C2": "Ubiquiti",
+    "00:15:5D": "Microsoft Hyper-V",
+    "00:E0:4C": "Realtek",
+    "00:1B:21": "Intel",
+    "3C:97:0E": "Intel / Lenovo",
 }
 
 # Prefix MAC (3 byte uppercase dipisah ':') untuk vendor CCTV & jaringan umum sebagai fallback.
@@ -219,8 +276,58 @@ def require_binaries(*binaries: str) -> bool:
     return False
 
 
+@lru_cache(maxsize=1)
+def load_system_oui_prefixes() -> dict[str, str]:
+    """Muat tabel OUI MAC->Vendor offline dari file sistem Arch Linux bila tersedia."""
+    table: dict[str, str] = {}
+    for candidate in SYSTEM_OUI_CANDIDATE_PATHS:
+        if not candidate.is_file():
+            continue
+        try:
+            content = candidate.read_text(encoding="utf-8", errors="ignore")
+        except OSError:
+            continue
+
+        if "nmap-mac-prefixes" in candidate.name:
+            for line in content.splitlines():
+                line = line.strip()
+                if not line or line.startswith("#") or len(line) < 8:
+                    continue
+                hex_part, _, vendor = line.partition(" ")
+                if len(hex_part) == 6:
+                    try:
+                        int(hex_part, 16)
+                    except ValueError:
+                        continue
+                    prefix = f"{hex_part[0:2]}:{hex_part[2:4]}:{hex_part[4:6]}".upper()
+                    vendor_clean = vendor.strip()
+                    if vendor_clean:
+                        table.setdefault(prefix, vendor_clean)
+        else:
+            for line in content.splitlines():
+                m = re.match(r"^\s*([0-9A-Fa-f]{2})[-:]([0-9A-Fa-f]{2})[-:]([0-9A-Fa-f]{2})\s+\(hex\)\s+(.+)$", line)
+                if m:
+                    prefix = f"{m.group(1)}:{m.group(2)}:{m.group(3)}".upper()
+                    vendor_clean = m.group(4).strip()
+                    if vendor_clean:
+                        table.setdefault(prefix, vendor_clean)
+        if table:
+            break
+    return table
+
+
+def normalize_mac(mac: str) -> str:
+    """Normalisasi format MAC address menjadi AA:BB:CC:DD:EE:FF atau string kosong jika tidak valid."""
+    if not mac:
+        return ""
+    cleaned = re.sub(r"[^0-9A-Fa-f]", "", mac.strip()).upper()
+    if len(cleaned) != 12:
+        return ""
+    return ":".join(cleaned[i : i + 2] for i in range(0, 12, 2))
+
+
 def lookup_oui_vendor(mac: str) -> str:
-    """Cari nama vendor dari prefix 3-byte MAC address jika tersedia di tabel lokal."""
+    """Cari nama vendor dari prefix 3-byte MAC address (CCTV prioritas + OUI sistem + fallback)."""
     if not mac:
         return ""
     cleaned = mac.strip().upper().replace("-", ":")
@@ -228,7 +335,44 @@ def lookup_oui_vendor(mac: str) -> str:
     if len(parts) < 3:
         return ""
     prefix = ":".join(parts[:3])
-    return KNOWN_OUI_PREFIXES.get(prefix, "")
+    if prefix in KNOWN_OUI_PREFIXES:
+        return KNOWN_OUI_PREFIXES[prefix]
+    sys_match = load_system_oui_prefixes().get(prefix)
+    if sys_match:
+        return sys_match
+    return COMMON_CONSUMER_OUI_PREFIXES.get(prefix, "")
+
+
+def guess_device_category(
+    vendor: str = "",
+    hostname: str = "",
+    mdns_services: Optional[list[str]] = None,
+    device_hint: str = "",
+    ports: Optional[list[PortRecord]] = None,
+) -> str:
+    """Klasifikasikan kategori perangkat LAN secara ramah teknisi (CCTV, PC/Laptop, Mobile/IoT, dll.)."""
+    is_cctv, _ = classify_cctv_device(
+        vendor=vendor,
+        device_hint=f"{hostname} {device_hint}".strip(),
+        ports=ports,
+    )
+    if is_cctv:
+        return "CCTV / NVR"
+
+    svc_txt = " ".join(mdns_services or []).lower()
+    combined = f"{vendor} {hostname} {device_hint} {svc_txt}".lower()
+
+    if any(k in combined for k in ("_googlecast", "_airplay", "smarttv", "bravia", "webos", "roku", "chromecast")):
+        return "Smart TV / Media"
+    if any(k in combined for k in ("mikrotik", "ubiquiti", "cisco", "ruijie", "tp-link", "d-link", "asuswrt", "openwrt", "gateway", "router", "ap-")):
+        return "Router / Switch / AP"
+    if any(k in combined for k in ("apple", "iphone", "ipad", "_companion-link", "samsung", "xiaomi", "oppo", "vivo", "realme", "android")):
+        return "Mobile / Apple"
+    if any(k in combined for k in ("espressif", "tuya", "shelly", "sonoff", "_homekit", "iot", "raspberry")):
+        return "IoT / Embedded"
+    if any(k in combined for k in ("_workstation", "_smb", "desktop", "laptop", "pc-", "intel", "realtek", "lenovo", "dell", "hewlett", "hp ", "vmware", "virtualbox")):
+        return "PC / Laptop / VM"
+    return "Perangkat LAN"
 
 
 def classify_cctv_device(
@@ -476,6 +620,7 @@ def choose_interface(
     allow_down: bool = False,
     prefer_wired: bool = True,
     prompt_label: str = "Pilih interface jaringan target",
+    explicit_name: Optional[str] = None,
 ) -> Optional[InterfaceInfo]:
     """Tampilkan daftar interface yang tersedia dan biarkan pengguna memilih."""
     topo = topo or get_network_topology()
@@ -487,6 +632,14 @@ def choose_interface(
         show_error("Tidak ada interface jaringan non-loopback yang terdeteksi.")
         return None
 
+    if explicit_name and explicit_name != "__AUTO__":
+        for iface in topo.interfaces:
+            if iface.name == explicit_name:
+                session.selected_interface = iface.name
+                return iface
+        show_error(f"Interface '{explicit_name}' tidak ditemukan.")
+        return None
+
     # Urutkan agar interface kabel UP / pilihan sesi berada di atas
     def sort_score(iface: InterfaceInfo) -> tuple[int, int, int, str]:
         sticky = 0 if iface.name == session.selected_interface else 1
@@ -495,7 +648,7 @@ def choose_interface(
         return (sticky, up_score, wired_score, iface.name)
 
     candidates = sorted(candidates, key=sort_score)
-    if len(candidates) == 1:
+    if len(candidates) == 1 or session.non_interactive or explicit_name == "__AUTO__":
         chosen = candidates[0]
         session.selected_interface = chosen.name
         console.print(
@@ -531,15 +684,34 @@ def choose_interface(
     return chosen
 
 
+def resolve_subnet_target(
+    raw_cidr: str,
+    topo: Optional[TopologyInfo] = None,
+) -> tuple[str, bool, Optional[str]]:
+    """Validasi CIDR dan deteksi apakah subnet terhubung lokal ke salah satu interface."""
+    topo = topo or get_network_topology()
+    net = ipaddress.IPv4Network(raw_cidr, strict=False)
+    net_str = str(net)
+    for iface in topo.interfaces:
+        for cidr in iface.ipv4_cidrs:
+            if str(ipaddress.IPv4Interface(cidr).network) == net_str:
+                return net_str, True, iface.name
+    return net_str, False, None
+
+
 def select_subnet_target(
     session: SessionState,
     topo: Optional[TopologyInfo] = None,
+    explicit_cidr: Optional[str] = None,
 ) -> tuple[str, bool, Optional[str]]:
     """Pilih subnet lokal dari interface aktif atau input manual CIDR (lintas VLAN).
 
     Mengembalikan (subnet_cidr, is_local_subnet, matching_interface_name).
     """
     topo = topo or get_network_topology()
+    if explicit_cidr:
+        return resolve_subnet_target(explicit_cidr, topo=topo)
+
     local_options: list[tuple[str, str, str]] = []
     seen_nets: set[str] = set()
 
@@ -563,6 +735,10 @@ def select_subnet_target(
                 None,
             )
         )
+
+    if session.non_interactive and menu_rows:
+        net_str, _, is_local, ifname = menu_rows[0]
+        return net_str, is_local, ifname
 
     if menu_rows:
         table = Table(box=box.SIMPLE, show_header=False, pad_edge=False)
@@ -709,3 +885,230 @@ def run_ping(
         return True, round(float(rtt_match.group(1)), 2)
 
     return True, None
+
+
+def read_arp_neighbors(interface: Optional[str] = None) -> list[dict[str, str]]:
+    """Baca tabel neighbor ARP kernel via 'ip -j neigh show' (fallback teks jika perlu)."""
+    if shutil.which("ip") is None:
+        return []
+    cmd = ["ip", "-j", "neigh", "show"]
+    if interface:
+        cmd.extend(["dev", interface])
+    try:
+        res = subprocess.run(cmd, capture_output=True, text=True, check=False, timeout=4)
+        if res.returncode == 0 and res.stdout.strip().startswith("["):
+            data = json.loads(res.stdout)
+            entries: list[dict[str, str]] = []
+            for item in data:
+                ip = str(item.get("dst", "")).strip()
+                lladdr = normalize_mac(str(item.get("lladdr", "")))
+                state_raw = item.get("state") or []
+                state = ",".join(str(s) for s in state_raw) if isinstance(state_raw, list) else str(state_raw)
+                dev = str(item.get("dev", interface or "")).strip()
+                if ip and "." in ip:
+                    entries.append({"ip": ip, "mac": lladdr, "state": state, "dev": dev})
+            return entries
+    except (OSError, subprocess.TimeoutExpired, json.JSONDecodeError):
+        pass
+    return []
+
+
+def build_nbstat_query(tx_id: int = 0x8201) -> bytes:
+    """Bangun paket query NetBIOS Name Service NBSTAT (UDP port 137) wildcard '*'."""
+    header = struct.pack("!HHHHHH", tx_id & 0xFFFF, 0x0000, 1, 0, 0, 0)
+    # '*' + 15 null byte dalam encoding Half-ASCII (CK + 30*'A')
+    qname = b"\x20CK" + (b"A" * 30) + b"\x00"
+    question = qname + struct.pack("!HH", 0x0021, 0x0001)
+    return header + question
+
+
+def _skip_dns_name(buf: bytes, offset: int) -> int:
+    """Lewati nama DNS terkompresi dengan perlindungan loop."""
+    visited: set[int] = set()
+    n = len(buf)
+    pos = offset
+    while pos < n:
+        if pos in visited:
+            return n
+        visited.add(pos)
+        ln = buf[pos]
+        if ln == 0:
+            return pos + 1
+        if (ln & 0xC0) == 0xC0:
+            return min(pos + 2, n)
+        pos += 1 + ln
+    return n
+
+
+def read_dns_name(buf: bytes, offset: int) -> tuple[str, int]:
+    """Dekode nama domain DNS (termasuk pointer kompresi) dan kembalikan (nama, offset_akhir)."""
+    labels: list[str] = []
+    pos = offset
+    end_pos: Optional[int] = None
+    visited: set[int] = set()
+    n = len(buf)
+
+    while pos < n and len(visited) < 64:
+        if pos in visited:
+            break
+        visited.add(pos)
+        ln = buf[pos]
+        if ln == 0:
+            if end_pos is None:
+                end_pos = pos + 1
+            break
+        if (ln & 0xC0) == 0xC0:
+            if pos + 1 >= n:
+                break
+            ptr = ((ln & 0x3F) << 8) | buf[pos + 1]
+            if end_pos is None:
+                end_pos = pos + 2
+            pos = ptr
+            continue
+        pos += 1
+        label = buf[pos : pos + ln].decode("utf-8", errors="ignore")
+        labels.append(label)
+        pos += ln
+
+    return ".".join(labels), (end_pos if end_pos is not None else min(pos, n))
+
+
+def parse_nbstat_response(packet: bytes) -> Optional[dict[str, str]]:
+    """Parse balasan NetBIOS NBSTAT (UDP/137) menjadi hostname, workgroup, dan MAC."""
+    if len(packet) < 12:
+        return None
+    _, flags, qdcount, ancount, _, _ = struct.unpack_from("!HHHHHH", packet, 0)
+    if (flags & 0x8000) == 0 or ancount < 1:
+        return None
+
+    pos = 12
+    for _ in range(qdcount):
+        pos = _skip_dns_name(packet, pos)
+        pos += 4
+        if pos > len(packet):
+            return None
+
+    for _ in range(ancount):
+        pos = _skip_dns_name(packet, pos)
+        if pos + 10 > len(packet):
+            return None
+        rtype, _, _, rdlen = struct.unpack_from("!HHIH", packet, pos)
+        pos += 10
+        rdata = packet[pos : pos + rdlen]
+        pos += rdlen
+        if rtype == 0x0021 and len(rdata) >= 1:
+            num_names = rdata[0]
+            cursor = 1
+            hostname = ""
+            workgroup = ""
+            for _ in range(num_names):
+                if cursor + 18 > len(rdata):
+                    break
+                raw_name = rdata[cursor : cursor + 15].decode("ascii", errors="ignore").strip()
+                suffix = rdata[cursor + 15]
+                nflags = struct.unpack_from("!H", rdata, cursor + 16)[0]
+                cursor += 18
+                is_group = bool(nflags & 0x8000)
+                if raw_name and not raw_name.startswith("__"):
+                    if not is_group and suffix in (0x00, 0x20) and not hostname:
+                        hostname = raw_name
+                    elif is_group and suffix in (0x00, 0x1E) and not workgroup:
+                        workgroup = raw_name
+            mac = ""
+            if cursor + 6 <= len(rdata):
+                mac_cand = ":".join(f"{b:02X}" for b in rdata[cursor : cursor + 6])
+                if mac_cand != "00:00:00:00:00:00":
+                    mac = mac_cand
+            if hostname or workgroup or mac:
+                return {"hostname": hostname, "workgroup": workgroup, "mac": mac}
+    return None
+
+
+def query_netbios_name(ip: str, timeout: float = 0.6) -> Optional[dict[str, str]]:
+    """Kirim query unicast NetBIOS NBSTAT (UDP/137) ke 1 IP target."""
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    sock.settimeout(timeout)
+    try:
+        sock.sendto(build_nbstat_query(), (ip, 137))
+        data, _ = sock.recvfrom(1024)
+        return parse_nbstat_response(data)
+    except OSError:
+        return None
+    finally:
+        sock.close()
+
+
+def _encode_dns_name(name: str) -> bytes:
+    """Encode nama domain DNS menjadi wire-format label-length."""
+    out = bytearray()
+    for part in name.strip(".").split("."):
+        encoded = part.encode("utf-8", errors="ignore")[:63]
+        if encoded:
+            out.append(len(encoded))
+            out.extend(encoded)
+    out.append(0)
+    return bytes(out)
+
+
+def build_mdns_query(names: list[str], qtype: int = 12, tx_id: int = 0) -> bytes:
+    """Bangun paket query DNS/mDNS (default PTR=12 untuk UDP port 5353)."""
+    header = struct.pack("!HHHHHH", tx_id & 0xFFFF, 0x0000, len(names), 0, 0, 0)
+    body = bytearray()
+    for name in names:
+        body.extend(_encode_dns_name(name))
+        body.extend(struct.pack("!HH", qtype, 0x0001))
+    return header + bytes(body)
+
+
+def parse_dns_response_packet(packet: bytes) -> dict[str, list[dict[str, str]]]:
+    """Ekstrak record A, PTR, SRV, dan TXT dari paket DNS/mDNS wire-format."""
+    result: dict[str, list[dict[str, str]]] = {"A": [], "PTR": [], "SRV": [], "TXT": []}
+    if len(packet) < 12:
+        return result
+    _, _, qdcount, ancount, nscount, arcount = struct.unpack_from("!HHHHHH", packet, 0)
+
+    pos = 12
+    for _ in range(qdcount):
+        pos = _skip_dns_name(packet, pos)
+        pos += 4
+        if pos > len(packet):
+            return result
+
+    total_rr = ancount + nscount + arcount
+    for _ in range(total_rr):
+        if pos >= len(packet):
+            break
+        rr_name, pos = read_dns_name(packet, pos)
+        if pos + 10 > len(packet):
+            break
+        rtype, _, _, rdlen = struct.unpack_from("!HHIH", packet, pos)
+        pos += 10
+        if pos + rdlen > len(packet):
+            break
+        rdata_start = pos
+        rdata = packet[pos : pos + rdlen]
+        pos += rdlen
+
+        if rtype == 1 and rdlen == 4:
+            ip_str = ".".join(str(b) for b in rdata)
+            result["A"].append({"name": rr_name, "ip": ip_str})
+        elif rtype == 12:
+            target, _ = read_dns_name(packet, rdata_start)
+            result["PTR"].append({"name": rr_name, "target": target})
+        elif rtype == 33 and rdlen >= 6:
+            port = struct.unpack_from("!H", rdata, 4)[0]
+            target, _ = read_dns_name(packet, rdata_start + 6)
+            result["SRV"].append({"name": rr_name, "port": str(port), "target": target})
+        elif rtype == 16 and rdlen >= 1:
+            txt_parts: list[str] = []
+            c = 0
+            while c < len(rdata):
+                ln = rdata[c]
+                c += 1
+                if c + ln > len(rdata):
+                    break
+                txt_parts.append(rdata[c : c + ln].decode("utf-8", errors="ignore"))
+                c += ln
+            if txt_parts:
+                result["TXT"].append({"name": rr_name, "txt": ", ".join(txt_parts)})
+    return result

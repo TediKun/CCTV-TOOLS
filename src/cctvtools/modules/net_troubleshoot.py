@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import ipaddress
+import json
 import re
+import shutil
 import socket
 import subprocess
 import time
@@ -470,7 +472,7 @@ def parse_ethtool_stats(raw: str) -> dict[str, int]:
     return errors
 
 
-def run_cable_and_path_check(session: SessionState) -> None:
+def run_cable_and_path_check(session: SessionState, iface_name: Optional[str] = None) -> None:
     """Modul 10: Cek Fisik Kabel (ethtool + error counter) & Jalur koneksi Gateway/NVR/Internet."""
     show_module_header(
         "Modul 10: Cek Fisik Kabel (ethtool) & Jalur",
@@ -479,7 +481,7 @@ def run_cable_and_path_check(session: SessionState) -> None:
     if not require_binaries("ethtool", "ping"):
         return
 
-    iface = choose_interface(session, allow_down=True, prefer_wired=True)
+    iface = choose_interface(session, allow_down=True, prefer_wired=True, explicit_name=iface_name)
     if iface is None:
         return
 
@@ -544,7 +546,7 @@ def run_cable_and_path_check(session: SessionState) -> None:
     topo = get_network_topology()
     gw_target = iface.gateway or topo.default_gateway
     gw_label = f"Gateway ({iface.name})" if iface.gateway else f"Gateway Default ({topo.default_interface or '-'})"
-    nvr_ip = prompt_text("Masukkan IP NVR untuk diuji jalur (kosongkan jika tidak perlu)", default="")
+    nvr_ip = "" if session.non_interactive else prompt_text("Masukkan IP NVR untuk diuji jalur (kosongkan jika tidak perlu)", default="")
 
     path_checks: list[tuple[str, str, bool, str]] = []
     with console.status("[cyan]Menguji konektivitas jalur & resolusi DNS...[/cyan]"):
@@ -755,5 +757,227 @@ def run_storm_and_lldp_check(session: SessionState) -> None:
             *[f"LLDP: {i.format_summary()}" for i in lldp_entries],
         ],
         title="Deteksi Broadcast Storm & LLDP PoE",
+        session=session,
+    )
+
+
+def _ping_payload_df(target: str, payload_size: int) -> bool:
+    """Uji ping dengan bit DF (Don't Fragment) untuk ukuran payload tertentu."""
+    try:
+        res = subprocess.run(
+            ["ping", "-n", "-M", "do", "-c", "1", "-W", "1", "-s", str(payload_size), target],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=3,
+        )
+        return res.returncode == 0
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+
+
+def discover_path_mtu(target: str, min_payload: int = 548, max_payload: int = 1472) -> Optional[int]:
+    """Cari MTU maksimum tanpa fragmentasi (PMTUD) menggunakan binary search ping DF."""
+    if _ping_payload_df(target, max_payload):
+        return max_payload + 28
+
+    ok_small, _ = run_ping(target, count=1, timeout_sec=1)
+    if not ok_small:
+        return None
+
+    low = min_payload
+    high = max_payload - 1
+    best = 0
+    while low <= high:
+        mid = (low + high) // 2
+        if _ping_payload_df(target, mid):
+            best = mid
+            low = mid + 1
+        else:
+            high = mid - 1
+    return (best + 28) if best > 0 else None
+
+
+def parse_traceroute_output(raw: str) -> list[dict[str, str]]:
+    """Parse output teks dari perintah traceroute -n."""
+    hops: list[dict[str, str]] = []
+    for line in raw.splitlines():
+        stripped = line.strip()
+        if not stripped or stripped.lower().startswith("traceroute"):
+            continue
+        m = re.match(r"^(\d+)\s+(.+)$", stripped)
+        if not m:
+            continue
+        hop_num = m.group(1)
+        rest = m.group(2).strip()
+        if rest.startswith("* *"):
+            hops.append({"hop": hop_num, "ip": "*", "rtt": "Timeout"})
+            continue
+        ip_m = re.search(r"(\d+\.\d+\.\d+\.\d+)", rest)
+        rtts = re.findall(r"([0-9]+(?:\.[0-9]+)?)\s*ms", rest)
+        hops.append(
+            {
+                "hop": hop_num,
+                "ip": ip_m.group(1) if ip_m else rest.split()[0],
+                "rtt": f"{rtts[0]} ms" if rtts else "-",
+            }
+        )
+    return hops
+
+
+def run_hop_trace(target: str, max_hops: int = 15) -> list[dict[str, str]]:
+    """Lacak rute hop ke target via traceroute, atau fallback ping -t <ttl> jika belum terpasang."""
+    if shutil.which("traceroute") is not None:
+        try:
+            res = subprocess.run(
+                ["traceroute", "-n", "-w", "1", "-q", "2", "-m", str(max_hops), target],
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=max_hops * 2 + 5,
+            )
+            parsed = parse_traceroute_output(res.stdout)
+            if parsed:
+                return parsed
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+
+    hops: list[dict[str, str]] = []
+    for ttl in range(1, max_hops + 1):
+        try:
+            res = subprocess.run(
+                ["ping", "-n", "-t", str(ttl), "-c", "1", "-W", "1", target],
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=3,
+            )
+            out = f"{res.stdout}\n{res.stderr}"
+            from_m = re.search(r"From\s+(\d+\.\d+\.\d+\.\d+)", out, re.IGNORECASE)
+            time_m = re.search(r"time=([0-9]+(?:\.[0-9]+)?)\s*ms", out)
+            if res.returncode == 0:
+                reply_m = re.search(r"from\s+(\d+\.\d+\.\d+\.\d+)", out, re.IGNORECASE)
+                hop_ip = reply_m.group(1) if reply_m else target
+                hops.append({"hop": str(ttl), "ip": hop_ip, "rtt": f"{time_m.group(1)} ms" if time_m else "OK"})
+                break
+            if from_m:
+                hops.append({"hop": str(ttl), "ip": from_m.group(1), "rtt": "TTL exceeded"})
+            else:
+                hops.append({"hop": str(ttl), "ip": "*", "rtt": "Timeout"})
+        except (OSError, subprocess.TimeoutExpired):
+            hops.append({"hop": str(ttl), "ip": "*", "rtt": "Timeout"})
+    return hops
+
+
+def parse_iperf3_json(raw_json: str) -> dict[str, object]:
+    """Ekstrak ringkasan throughput Mbps & retransmits dari output JSON `iperf3 -J`."""
+    data = json.loads(raw_json)
+    if "error" in data and data["error"]:
+        return {"ok": False, "error": str(data["error"])}
+    end = data.get("end") or {}
+    sum_sent = end.get("sum_sent") or {}
+    sum_recv = end.get("sum_received") or {}
+    sent_mbps = round(float(sum_sent.get("bits_per_second", 0.0)) / 1_000_000.0, 2)
+    recv_mbps = round(float(sum_recv.get("bits_per_second", 0.0)) / 1_000_000.0, 2)
+    retransmits = int(sum_sent.get("retransmits", 0))
+    return {
+        "ok": True,
+        "sent_mbps": sent_mbps,
+        "recv_mbps": recv_mbps,
+        "retransmits": retransmits,
+    }
+
+
+def run_advanced_path_diagnostics(session: SessionState) -> None:
+    """Modul 24: Diagnostik Jalur Lanjutan (Cek MTU, Traceroute Hop & iperf3 Throughput)."""
+    show_module_header(
+        "Modul 24: Diagnostik Jalur Lanjutan (MTU, Traceroute & iperf3)",
+        "Menemukan fragmentasi MTU lintas VLAN/VPN, melacak hop router, & uji throughput kabel",
+    )
+    if not require_binaries("ping"):
+        return
+
+    topo = get_network_topology()
+    default_target = topo.default_gateway or "8.8.8.8"
+    target = prompt_text("Masukkan IP / host tujuan (mis. IP NVR lintas VLAN / Gateway / Server)", default=default_target)
+
+    with console.status(f"[cyan]Menguji Path MTU & Traceroute menuju {target}...[/cyan]", spinner="dots"):
+        mtu = discover_path_mtu(target)
+        hops = run_hop_trace(target, max_hops=15)
+
+    if mtu is None:
+        mtu_label = "[red]Tidak terjangkau / ICMP diblokir[/red]"
+        mtu_note = "Pastikan target membalas ICMP untuk uji MTU"
+        mtu_txt = "N/A"
+    elif mtu >= 1500:
+        mtu_label = f"[bold green]{mtu} bytes (Normal)[/bold green]"
+        mtu_note = "Tidak ada pemotongan paket Ethernet standar"
+        mtu_txt = f"{mtu} bytes"
+    else:
+        mtu_label = f"[bold yellow]{mtu} bytes (Terfragmentasi / Terbatas)[/bold yellow]"
+        mtu_note = f"MTU < 1500! Atur MTU/MSS kamera/VPN <= {mtu} agar stream RTSP tidak patah"
+        mtu_txt = f"{mtu} bytes"
+
+    mtu_tbl = Table(title=f"Hasil Path MTU Discovery -> {target}", box=box.ROUNDED)
+    mtu_tbl.add_column("Parameter", style="bold")
+    mtu_tbl.add_column("Hasil")
+    mtu_tbl.add_column("Keterangan")
+    mtu_tbl.add_row("Max Path MTU", mtu_label, mtu_note)
+    console.print()
+    console.print(mtu_tbl)
+
+    hop_tbl = Table(title=f"Jejak Hop Rute -> {target}", box=box.ROUNDED)
+    hop_tbl.add_column("Hop", style="cyan", justify="right")
+    hop_tbl.add_column("IP Router / Host", style="bold")
+    hop_tbl.add_column("Latency / Status")
+
+    export_rows: list[list[str]] = [["MTU", target, mtu_txt, mtu_note]]
+    for h in hops:
+        hop_tbl.add_row(h["hop"], h["ip"], h["rtt"])
+        export_rows.append([f"Hop {h['hop']}", h["ip"], h["rtt"], "-"])
+    console.print(hop_tbl)
+
+    if not session.non_interactive and prompt_confirm(
+        f"Jalankan uji throughput TCP iperf3 ke {target} (butuh 'iperf3 -s' aktif di tujuan)?",
+        default=False,
+    ):
+        if require_binaries("iperf3"):
+            try:
+                with console.status(f"[cyan]Menjalankan iperf3 ke {target} (5 detik)...[/cyan]"):
+                    ip_res = subprocess.run(
+                        ["iperf3", "-c", target, "-t", "5", "-J"],
+                        capture_output=True,
+                        text=True,
+                        check=False,
+                        timeout=15,
+                    )
+                parsed = parse_iperf3_json(ip_res.stdout) if ip_res.stdout.strip() else {"ok": False, "error": ip_res.stderr.strip() or "Output kosong"}
+            except (OSError, subprocess.TimeoutExpired, json.JSONDecodeError) as exc:
+                parsed = {"ok": False, "error": str(exc)}
+
+            if parsed.get("ok"):
+                show_success(
+                    f"Upload (Send): [bold]{parsed['sent_mbps']} Mbps[/bold] | "
+                    f"Download (Recv): [bold]{parsed['recv_mbps']} Mbps[/bold] | "
+                    f"TCP Retransmits: {parsed['retransmits']}",
+                    title="Hasil iperf3 Throughput",
+                )
+                export_rows.append(
+                    ["iperf3", target, f"Send={parsed['sent_mbps']} Mbps / Recv={parsed['recv_mbps']} Mbps", f"Retransmits={parsed['retransmits']}"]
+                )
+            else:
+                show_error(f"Uji iperf3 gagal: {parsed.get('error')}")
+
+    export_report(
+        module_name="advanced_path_diag",
+        target=target,
+        headers=["Tipe", "Target_Hop", "Nilai", "Keterangan"],
+        rows=export_rows,
+        summary_lines=[
+            f"Target: {target}",
+            f"Max Path MTU: {mtu_txt}",
+            f"Total Hop Tercatat: {len(hops)}",
+        ],
+        title="Diagnostik Jalur Lanjutan (MTU & Hop)",
         session=session,
     )

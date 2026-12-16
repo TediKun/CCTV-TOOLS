@@ -60,13 +60,18 @@ def export_report(
             summary_lines=summary_lines,
         )
 
-    console.print()
-    if not prompt_confirm("Simpan hasil ke file?", default=False):
-        return None
+    if session is not None and session.non_interactive:
+        if session.auto_export_fmt not in ("csv", "txt"):
+            return None
+        ext = session.auto_export_fmt
+    else:
+        console.print()
+        if not prompt_confirm("Simpan hasil ke file?", default=False):
+            return None
 
-    console.print("Format laporan: [cyan][1][/cyan] CSV (default)  [cyan][2][/cyan] TXT")
-    fmt_choice = prompt_int("Pilih format", 1, 2, default=1)
-    ext = "csv" if fmt_choice == 1 else "txt"
+        console.print("Format laporan: [cyan][1][/cyan] CSV (default)  [cyan][2][/cyan] TXT")
+        fmt_choice = prompt_int("Pilih format", 1, 2, default=1)
+        ext = "csv" if fmt_choice == 1 else "txt"
 
     reports_dir, owner = resolve_user_reports_dir()
     reports_dir.mkdir(parents=True, exist_ok=True)

@@ -57,7 +57,7 @@ def _render_free_ip_panel(
     console.print(Panel(body, title="Ringkasan Kapasitas IP", border_style="green", box=box.ROUNDED))
 
 
-def run_quick_scan(session: SessionState) -> None:
+def run_quick_scan(session: SessionState, target_cidr: Optional[str] = None) -> None:
     """Modul 2: Quick Scan (Subnet) untuk pemetaan IP Terpakai vs Kosong."""
     show_module_header(
         "Modul 2: Quick Scan (Subnet)",
@@ -66,7 +66,11 @@ def run_quick_scan(session: SessionState) -> None:
     if not require_binaries("nmap", "ip"):
         return
 
-    target_subnet, is_local, _ = select_subnet_target(session)
+    try:
+        target_subnet, is_local, _ = select_subnet_target(session, explicit_cidr=target_cidr)
+    except ValueError as exc:
+        show_error(f"Format CIDR tidak valid: {exc}")
+        return
     nmap_args = (
         ["-sn", "-PR", target_subnet]
         if is_local
@@ -120,7 +124,7 @@ def run_quick_scan(session: SessionState) -> None:
     )
 
 
-def run_deep_cctv_scan(session: SessionState) -> None:
+def run_deep_cctv_scan(session: SessionState, target_cidr: Optional[str] = None) -> None:
     """Modul 3: Deep CCTV Scan (Subnet) dengan deteksi layanan port CCTV & http-title."""
     show_module_header(
         "Modul 3: Deep CCTV Scan (Subnet)",
@@ -129,7 +133,11 @@ def run_deep_cctv_scan(session: SessionState) -> None:
     if not require_binaries("nmap", "ip"):
         return
 
-    target_subnet, _, _ = select_subnet_target(session)
+    try:
+        target_subnet, _, _ = select_subnet_target(session, explicit_cidr=target_cidr)
+    except ValueError as exc:
+        show_error(f"Format CIDR tidak valid: {exc}")
+        return
     nmap_args = [
         "-sV",
         "--script",
@@ -210,7 +218,7 @@ def run_deep_cctv_scan(session: SessionState) -> None:
     )
 
 
-def run_single_ip_check(session: SessionState) -> None:
+def run_single_ip_check(session: SessionState, target_ip_arg: Optional[str] = None) -> None:
     """Modul 4: Cek 1 IP Spesifik sebelum dipakai kamera baru."""
     show_module_header(
         "Modul 4: Cek 1 IP Spesifik",
@@ -219,14 +227,22 @@ def run_single_ip_check(session: SessionState) -> None:
     if not require_binaries("nmap"):
         return
 
-    while True:
-        raw_ip = prompt_text("Masukkan IP yang ingin dicek (contoh: 192.168.1.50)")
+    if target_ip_arg:
         try:
-            ip_obj = ipaddress.IPv4Address(raw_ip)
+            ip_obj = ipaddress.IPv4Address(target_ip_arg.strip())
             target_ip = str(ip_obj)
-            break
         except ValueError:
-            console.print("[red]Alamat IPv4 tidak valid.[/red]")
+            show_error(f"Alamat IPv4 tidak valid: {target_ip_arg}")
+            return
+    else:
+        while True:
+            raw_ip = prompt_text("Masukkan IP yang ingin dicek (contoh: 192.168.1.50)")
+            try:
+                ip_obj = ipaddress.IPv4Address(raw_ip)
+                target_ip = str(ip_obj)
+                break
+            except ValueError:
+                console.print("[red]Alamat IPv4 tidak valid.[/red]")
 
     topo = get_network_topology()
     local_iface: Optional[str] = None

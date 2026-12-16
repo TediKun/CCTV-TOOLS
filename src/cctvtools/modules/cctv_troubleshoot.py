@@ -38,6 +38,15 @@ from cctvtools.utils.network import (
     require_binaries,
     run_arping,
 )
+from cctvtools.utils.onvif_client import (
+    build_soap_envelope,
+    derive_media_service_url,
+    discover_onvif_device_url,
+    extract_xml_text_by_tag,
+    parse_onvif_profiles,
+    post_onvif_soap,
+    soap_is_unauthorized,
+)
 from cctvtools.utils.session import HostRecord, SessionState
 from cctvtools.utils.ui import (
     build_host_lookup,
@@ -48,6 +57,7 @@ from cctvtools.utils.ui import (
     select_target_ips,
     show_error,
     show_module_header,
+    show_success,
     show_warning,
     status_badge,
 )
@@ -209,19 +219,23 @@ def _create_bound_udp_socket(
     return sock
 
 
-def run_onvif_discovery(session: SessionState) -> None:
+def run_onvif_discovery(
+    session: SessionState,
+    iface_name: Optional[str] = None,
+    listen_sec: Optional[int] = None,
+) -> None:
     """Modul 5: ONVIF / Broadcast Discovery (WS-Discovery UDP 239.255.255.250:3702)."""
     show_module_header(
         "Modul 5: ONVIF / Broadcast Discovery",
         "Menemukan kamera ONVIF melalui multicast WS-Discovery (239.255.255.250:3702)",
     )
 
-    iface = choose_interface(session, allow_down=False, prefer_wired=True)
+    iface = choose_interface(session, allow_down=False, prefer_wired=True, explicit_name=iface_name)
     if iface is None:
         return
 
-    listen_sec = prompt_int("Durasi mendengarkan respons ONVIF (detik)", 3, 20, default=6)
-    devices = discover_onvif_devices(iface.name, iface.primary_ip, listen_sec)
+    dur = listen_sec or (6 if session.non_interactive else prompt_int("Durasi mendengarkan respons ONVIF (detik)", 3, 20, default=6))
+    devices = discover_onvif_devices(iface.name, iface.primary_ip, dur)
 
     if not devices:
         show_warning(
@@ -463,18 +477,22 @@ def parse_dahua_discovery_response(raw: bytes, src_ip: str) -> Optional[dict[str
     }
 
 
-def run_vendor_discovery(session: SessionState) -> None:
+def run_vendor_discovery(
+    session: SessionState,
+    iface_name: Optional[str] = None,
+    listen_sec: Optional[int] = None,
+) -> None:
     """Modul 17: Discovery Khusus Vendor (Hikvision SADP & Dahua ConfigTool) di terminal."""
     show_module_header(
         "Modul 17: Discovery Vendor (Hikvision SADP & Dahua)",
         "Menemukan kamera Hikvision (UDP 37020) & Dahua (UDP 37810) termasuk kamera belum aktivasi",
     )
 
-    iface = choose_interface(session, allow_down=False, prefer_wired=True)
+    iface = choose_interface(session, allow_down=False, prefer_wired=True, explicit_name=iface_name)
     if iface is None:
         return
 
-    listen_sec = prompt_int("Durasi pencarian vendor (detik)", 3, 20, default=5)
+    listen_sec = listen_sec or (5 if session.non_interactive else prompt_int("Durasi pencarian vendor (detik)", 3, 20, default=5))
 
     sock_sadp = _create_bound_udp_socket(iface.name, iface.primary_ip, broadcast=True)
     sock_dahua = _create_bound_udp_socket(iface.name, iface.primary_ip, broadcast=True)
@@ -1007,12 +1025,9 @@ def parse_onvif_system_datetime(xml_text: str) -> Optional[datetime]:
 
 def _fetch_camera_utc_time(ip: str, known_xaddrs: str = "") -> tuple[Optional[datetime], str]:
     """Ambil waktu UTC kamera via ONVIF GetSystemDateAndTime, HTTP Date, atau RTSP Date."""
-    soap_req = (
-        '<?xml version="1.0" encoding="utf-8"?>'
-        '<s:Envelope xmlns:s="http://www.w3.org/2003/05/soap-envelope" '
-        'xmlns:tds="http://www.onvif.org/ver10/device/wsdl">'
-        "<s:Body><tds:GetSystemDateAndTime/></s:Body>"
-        "</s:Envelope>"
+    soap_req = build_soap_envelope(
+        "<tds:GetSystemDateAndTime/>",
+        extra_namespaces='xmlns:tds="http://www.onvif.org/ver10/device/wsdl"',
     )
     urls = []
     if known_xaddrs and known_xaddrs != "-":
@@ -1020,29 +1035,11 @@ def _fetch_camera_utc_time(ip: str, known_xaddrs: str = "") -> tuple[Optional[da
     urls.extend([f"http://{ip}:80/onvif/device_service", f"http://{ip}:8000/onvif/device_service", f"http://{ip}:8080/onvif/device_service"])
 
     for url in dict.fromkeys(urls):
-        req = urllib.request.Request(
-            url,
-            data=soap_req.encode("utf-8"),
-            headers={"Content-Type": "application/soap+xml; charset=utf-8"},
-            method="POST",
-        )
-        try:
-            with urllib.request.urlopen(req, timeout=2.0) as resp:
-                body = resp.read(16384).decode("utf-8", errors="ignore")
-                dt = parse_onvif_system_datetime(body)
-                if dt:
-                    return dt, "ONVIF GetSystemDateAndTime"
-                date_hdr = resp.headers.get("Date")
-                if date_hdr:
-                    return _parse_rfc_date(date_hdr), "HTTP Date Header"
-        except urllib.error.HTTPError as exc:
-            date_hdr = exc.headers.get("Date") if exc.headers else None
-            if date_hdr:
-                parsed_dt = _parse_rfc_date(date_hdr)
-                if parsed_dt:
-                    return parsed_dt, "HTTP Date Header"
-        except (urllib.error.URLError, TimeoutError, OSError):
-            pass
+        code, body = post_onvif_soap(url, soap_req, timeout=2.0)
+        if code == 200:
+            dt = parse_onvif_system_datetime(body)
+            if dt:
+                return dt, "ONVIF GetSystemDateAndTime"
 
     # Fallback HTTP HEAD port 80 / 8080
     for port in (80, 8080):
@@ -1158,3 +1155,283 @@ def run_ntp_time_audit(session: SessionState) -> None:
         title="Audit Sinkronisasi Jam Kamera (NTP)",
         session=session,
     )
+
+
+def extract_onvif_uris_for_camera(
+    ip: str,
+    known_xaddrs: str = "",
+    username: str = "",
+    password: str = "",
+) -> dict[str, object]:
+    """Ambil daftar profil ONVIF, Stream RTSP URI (Main/Sub), dan Snapshot URI untuk 1 kamera."""
+    dev_url, code, body = discover_onvif_device_url(
+        ip, known_xaddrs=known_xaddrs, username=username, password=password
+    )
+    if dev_url is None:
+        return {"ok": False, "error": "Endpoint ONVIF tidak merespons"}
+    if code in (401, 403) or soap_is_unauthorized(body):
+        return {"ok": False, "error": f"Autentikasi ditolak (HTTP {code or 'SOAP'})"}
+
+    model = extract_xml_text_by_tag(body, "Model") or extract_xml_text_by_tag(body, "Manufacturer") or "-"
+    media_url = derive_media_service_url(dev_url)
+    prof_env = build_soap_envelope(
+        "<trt:GetProfiles/>",
+        extra_namespaces='xmlns:trt="http://www.onvif.org/ver10/media/wsdl"',
+        username=username,
+        password=password,
+    )
+    p_code, p_body = post_onvif_soap(media_url, prof_env, timeout=3.0, username=username, password=password)
+    if p_code != 200 or soap_is_unauthorized(p_body):
+        return {"ok": False, "error": f"GetProfiles gagal (HTTP {p_code or 'Error'})"}
+
+    profiles = parse_onvif_profiles(p_body)
+    if not profiles:
+        return {"ok": False, "error": "Tidak ada profil media ONVIF"}
+
+    stream_entries: list[dict[str, str]] = []
+    snapshot_uri = "-"
+    media_ns = (
+        'xmlns:trt="http://www.onvif.org/ver10/media/wsdl" '
+        'xmlns:tt="http://www.onvif.org/ver10/schema"'
+    )
+
+    for idx, prof in enumerate(profiles[:3]):
+        stream_body = (
+            "<trt:GetStreamUri>"
+            "<trt:StreamSetup><tt:Stream>RTP-Unicast</tt:Stream>"
+            "<tt:Transport><tt:Protocol>RTSP</tt:Protocol></tt:Transport></trt:StreamSetup>"
+            f"<trt:ProfileToken>{prof.token}</trt:ProfileToken>"
+            "</trt:GetStreamUri>"
+        )
+        s_env = build_soap_envelope(stream_body, extra_namespaces=media_ns, username=username, password=password)
+        s_code, s_body = post_onvif_soap(media_url, s_env, timeout=3.0, username=username, password=password)
+        uri = extract_xml_text_by_tag(s_body, "Uri") if s_code == 200 else ""
+        label = prof.name or prof.token
+        if prof.resolution:
+            label = f"{label} ({prof.resolution})"
+        stream_entries.append({"profile": label, "uri": uri or f"(Gagal HTTP {s_code})"})
+
+        if idx == 0:
+            snap_env = build_soap_envelope(
+                f"<trt:GetSnapshotUri><trt:ProfileToken>{prof.token}</trt:ProfileToken></trt:GetSnapshotUri>",
+                extra_namespaces=media_ns,
+                username=username,
+                password=password,
+            )
+            sn_code, sn_body = post_onvif_soap(media_url, snap_env, timeout=2.5, username=username, password=password)
+            if sn_code == 200:
+                sn_uri = extract_xml_text_by_tag(sn_body, "Uri")
+                if sn_uri:
+                    snapshot_uri = sn_uri
+
+    return {"ok": True, "model": model, "streams": stream_entries, "snapshot_uri": snapshot_uri}
+
+
+def sync_onvif_time_for_camera(
+    ip: str,
+    known_xaddrs: str = "",
+    username: str = "",
+    password: str = "",
+    utc_dt: Optional[datetime] = None,
+) -> tuple[bool, str]:
+    """Sinkronkan jam kamera lewat ONVIF SetSystemDateAndTime ke waktu UTC saat ini."""
+    dev_url, code, body = discover_onvif_device_url(
+        ip, known_xaddrs=known_xaddrs, username=username, password=password
+    )
+    if dev_url is None:
+        return False, "Endpoint ONVIF tidak merespons"
+    if code in (401, 403) or soap_is_unauthorized(body):
+        return False, f"Autentikasi ditolak (HTTP {code or 'SOAP'})"
+
+    now = (utc_dt or datetime.now(timezone.utc)).astimezone(timezone.utc)
+    set_body = (
+        "<tds:SetSystemDateAndTime>"
+        "<tds:DateTimeType>Manual</tds:DateTimeType>"
+        "<tds:DaylightSavings>false</tds:DaylightSavings>"
+        "<tds:UTCDateTime>"
+        f"<tt:Time><tt:Hour>{now.hour}</tt:Hour><tt:Minute>{now.minute}</tt:Minute><tt:Second>{now.second}</tt:Second></tt:Time>"
+        f"<tt:Date><tt:Year>{now.year}</tt:Year><tt:Month>{now.month}</tt:Month><tt:Day>{now.day}</tt:Day></tt:Date>"
+        "</tds:UTCDateTime>"
+        "</tds:SetSystemDateAndTime>"
+    )
+    env = build_soap_envelope(
+        set_body,
+        extra_namespaces=(
+            'xmlns:tds="http://www.onvif.org/ver10/device/wsdl" '
+            'xmlns:tt="http://www.onvif.org/ver10/schema"'
+        ),
+        username=username,
+        password=password,
+    )
+    r_code, r_body = post_onvif_soap(dev_url, env, timeout=3.0, username=username, password=password)
+    if r_code == 200 and not soap_is_unauthorized(r_body) and "Fault" not in r_body:
+        return True, f"Tersinkron ke {now.strftime('%Y-%m-%d %H:%M:%S')} UTC"
+    reason = extract_xml_text_by_tag(r_body, "Text") or f"HTTP {r_code}"
+    return False, f"Gagal ({reason})"
+
+
+def reboot_onvif_camera(
+    ip: str,
+    known_xaddrs: str = "",
+    username: str = "",
+    password: str = "",
+) -> tuple[bool, str]:
+    """Kirim perintah ONVIF SystemReboot ke satu kamera."""
+    dev_url, code, body = discover_onvif_device_url(
+        ip, known_xaddrs=known_xaddrs, username=username, password=password
+    )
+    if dev_url is None:
+        return False, "Endpoint ONVIF tidak merespons"
+    if code in (401, 403) or soap_is_unauthorized(body):
+        return False, f"Autentikasi ditolak (HTTP {code or 'SOAP'})"
+
+    env = build_soap_envelope(
+        "<tds:SystemReboot/>",
+        extra_namespaces='xmlns:tds="http://www.onvif.org/ver10/device/wsdl"',
+        username=username,
+        password=password,
+    )
+    r_code, r_body = post_onvif_soap(dev_url, env, timeout=3.5, username=username, password=password)
+    if r_code == 200 and not soap_is_unauthorized(r_body) and "Fault" not in r_body:
+        msg = extract_xml_text_by_tag(r_body, "Message") or "Reboot diterima"
+        return True, msg
+    reason = extract_xml_text_by_tag(r_body, "Text") or f"HTTP {r_code}"
+    return False, f"Gagal ({reason})"
+
+
+def run_onvif_mass_config(session: SessionState) -> None:
+    """Modul 23: ONVIF Mass Configurator (Stream URI Extractor, Sync Jam & Remote Reboot)."""
+    show_module_header(
+        "Modul 23: ONVIF Mass Configurator & URI Extractor",
+        "Ambil Main/Sub Stream URI, sinkronkan jam banyak kamera, atau reboot jarak jauh via ONVIF",
+    )
+
+    ips, target_label = select_target_ips(
+        session, allow_file=True, prefer_cctv=True, allow_cidr=False
+    )
+    if not ips:
+        return
+
+    menu = Table(box=box.SIMPLE, show_header=False, pad_edge=False)
+    menu.add_row("[cyan][1][/cyan]", "Dump Main & Sub Stream RTSP URI + Snapshot URI (Siap salin)")
+    menu.add_row("[cyan][2][/cyan]", "Mass Sync Jam Kamera ke Waktu Sistem (SetSystemDateAndTime)")
+    menu.add_row("[cyan][3][/cyan]", "Remote Reboot Kamera (SystemReboot)")
+    menu.add_row("[cyan][0][/cyan]", "Kembali ke Menu Utama")
+    console.print(menu)
+
+    action = prompt_int("Pilih aksi Modul 23", 0, 3, default=1)
+    if action == 0:
+        return
+
+    username = prompt_text("Username ONVIF kamera", default="admin")
+    password = getpass.getpass("Password ONVIF (disembunyikan, tidak disimpan ke file): ")
+    host_lookup = build_host_lookup(session)
+
+    if action == 1:
+        table = Table(title="Daftar ONVIF Stream & Snapshot URI", box=box.ROUNDED)
+        table.add_column("IP Kamera", style="bold cyan")
+        table.add_column("Model")
+        table.add_column("Profil")
+        table.add_column("RTSP Stream URI")
+        table.add_column("Snapshot URI")
+
+        export_rows: list[list[str]] = []
+        with console.status(f"[cyan]Mengambil Stream URI dari {len(ips)} kamera ONVIF...[/cyan]"):
+            for ip in ips:
+                known = host_lookup.get(ip)
+                xaddrs = known.onvif_xaddrs if known else ""
+                res = extract_onvif_uris_for_camera(ip, known_xaddrs=xaddrs, username=username, password=password)
+                if not res.get("ok"):
+                    err = str(res.get("error", "-"))
+                    table.add_row(ip, "-", "-", f"[red]{err}[/red]", "-")
+                    export_rows.append([ip, "-", "-", err, "-"])
+                    continue
+                model = str(res.get("model", "-"))
+                snap = str(res.get("snapshot_uri", "-"))
+                streams = res.get("streams") or []
+                for idx, s in enumerate(streams):  # type: ignore[var-annotated]
+                    table.add_row(
+                        ip if idx == 0 else "",
+                        model if idx == 0 else "",
+                        str(s["profile"]),
+                        str(s["uri"]),
+                        snap if idx == 0 else "",
+                    )
+                    export_rows.append([ip, model, str(s["profile"]), str(s["uri"]), snap if idx == 0 else ""])
+
+        console.print()
+        console.print(table)
+        export_report(
+            module_name="onvif_stream_uris",
+            target=target_label,
+            headers=["IP", "Model", "Profil", "RTSP_URI", "Snapshot_URI"],
+            rows=export_rows,
+            summary_lines=[f"Total Kamera Diuji: {len(ips)}"],
+            title="ONVIF Stream & Snapshot URI",
+            session=session,
+        )
+
+    elif action == 2:
+        table = Table(title="Hasil Mass Sync Jam Kamera (ONVIF)", box=box.ROUNDED)
+        table.add_column("IP Kamera", style="bold cyan")
+        table.add_column("Status", justify="center")
+        table.add_column("Keterangan")
+
+        export_rows = []
+        ok_cnt = 0
+        with console.status(f"[cyan]Menyinkronkan waktu pada {len(ips)} kamera...[/cyan]"):
+            for ip in ips:
+                known = host_lookup.get(ip)
+                xaddrs = known.onvif_xaddrs if known else ""
+                ok, msg = sync_onvif_time_for_camera(ip, known_xaddrs=xaddrs, username=username, password=password)
+                if ok:
+                    ok_cnt += 1
+                table.add_row(ip, status_badge("safe", "SUKSES") if ok else status_badge("risk", "GAGAL"), msg)
+                export_rows.append([ip, "SUKSES" if ok else "GAGAL", msg])
+
+        console.print()
+        console.print(table)
+        show_success(f"{ok_cnt}/{len(ips)} kamera berhasil disinkronkan waktunya.") if ok_cnt else None
+        export_report(
+            module_name="onvif_mass_sync_time",
+            target=target_label,
+            headers=["IP", "Status", "Keterangan"],
+            rows=export_rows,
+            summary_lines=[f"Berhasil: {ok_cnt}/{len(ips)}"],
+            title="ONVIF Mass Sync Jam Kamera",
+            session=session,
+        )
+
+    elif action == 3:
+        if not prompt_confirm(
+            f"KONFIRMASI: Yakin ingin me-reboot {len(ips)} kamera secara jarak jauh sekarang?",
+            default=False,
+        ):
+            console.print("[yellow]Remote reboot dibatalkan.[/yellow]")
+            return
+
+        table = Table(title="Hasil Remote Reboot Kamera (ONVIF)", box=box.ROUNDED)
+        table.add_column("IP Kamera", style="bold cyan")
+        table.add_column("Status", justify="center")
+        table.add_column("Respons Kamera")
+
+        export_rows = []
+        with console.status(f"[cyan]Mengirim perintah SystemReboot ke {len(ips)} kamera...[/cyan]"):
+            for ip in ips:
+                known = host_lookup.get(ip)
+                xaddrs = known.onvif_xaddrs if known else ""
+                ok, msg = reboot_onvif_camera(ip, known_xaddrs=xaddrs, username=username, password=password)
+                table.add_row(ip, status_badge("safe", "TERKIRIM") if ok else status_badge("risk", "GAGAL"), msg)
+                export_rows.append([ip, "TERKIRIM" if ok else "GAGAL", msg])
+
+        console.print()
+        console.print(table)
+        export_report(
+            module_name="onvif_remote_reboot",
+            target=target_label,
+            headers=["IP", "Status", "Respons"],
+            rows=export_rows,
+            summary_lines=[f"Total Target Reboot: {len(ips)}"],
+            title="ONVIF Remote Reboot",
+            session=session,
+        )

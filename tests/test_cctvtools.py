@@ -133,12 +133,14 @@ from cctvtools.modules import (  # noqa: E402
     ai_advisor,
     cctv_troubleshoot,
     ip_scanner,
+    lab_gateway,
+    lan_monitor,
     net_troubleshoot,
     planning_tools,
     security_audit,
     segment_sniffer,
 )
-from cctvtools.utils import exporter, gemini_client, network, nmap_parser, session, ui  # noqa: E402
+from cctvtools.utils import exporter, gemini_client, network, nmap_parser, onvif_client, session, ui  # noqa: E402
 
 
 class NetworkUtilsTests(unittest.TestCase):
@@ -358,7 +360,7 @@ class ProtocolAndModuleTests(unittest.TestCase):
 
         with mock.patch.object(
             security_audit,
-            "_post_soap",
+            "post_onvif_soap",
             side_effect=[dev_ok, prof_ok, uri_ok],
         ):
             verdict, endpoint, detail, rtsp_paths = security_audit.probe_onvif_auth(
@@ -424,7 +426,132 @@ class SessionAndExporterTests(unittest.TestCase):
             self.assertIn("AMAN / KOSONG", txt_content)
 
     def test_menu_dispatch_complete(self) -> None:
-        self.assertEqual(set(cli_main.MENU_DISPATCH.keys()), set(range(1, 23)))
+        self.assertEqual(set(cli_main.MENU_DISPATCH.keys()), set(range(1, 31)))
+
+    def test_onvif_wsse_header_and_mass_config_helpers(self) -> None:
+        hdr = onvif_client.build_wsse_header("admin", "Rahasia123")
+        self.assertIn("PasswordDigest", hdr)
+        self.assertIn("<wsse:Username>admin</wsse:Username>", hdr)
+
+        prof_xml = (
+            "<GetProfilesResponse>"
+            '<Profiles token="MainStream"><Name>Main</Name>'
+            "<VideoEncoderConfiguration><Resolution><Width>2560</Width><Height>1440</Height></Resolution></VideoEncoderConfiguration>"
+            "</Profiles>"
+            '<Profiles token="SubStream"><Name>Sub</Name></Profiles>'
+            "</GetProfilesResponse>"
+        )
+        profs = onvif_client.parse_onvif_profiles(prof_xml)
+        self.assertEqual(len(profs), 2)
+        self.assertEqual((profs[0].token, profs[0].resolution), ("MainStream", "2560x1440"))
+
+        with (
+            mock.patch.object(
+                cctv_troubleshoot,
+                "discover_onvif_device_url",
+                return_value=("http://192.168.1.64:80/onvif/device_service", 200, "<Model>DS-2CD</Model>"),
+            ),
+            mock.patch.object(
+                cctv_troubleshoot,
+                "post_onvif_soap",
+                side_effect=[
+                    (200, prof_xml),
+                    (200, "<Uri>rtsp://192.168.1.64:554/Streaming/Channels/101</Uri>"),
+                    (200, "<Uri>http://192.168.1.64/onvif-http/snapshot?Profile_1</Uri>"),
+                    (200, "<Uri>rtsp://192.168.1.64:554/Streaming/Channels/102</Uri>"),
+                    (200, "<SetSystemDateAndTimeResponse/>"),
+                    (200, "<SystemRebootResponse><Message>Rebooting</Message></SystemRebootResponse>"),
+                ],
+            ),
+        ):
+            uri_res = cctv_troubleshoot.extract_onvif_uris_for_camera("192.168.1.64", username="admin", password="pw")
+            self.assertTrue(uri_res["ok"])
+            self.assertEqual(len(uri_res["streams"]), 2)
+            self.assertIn("snapshot", str(uri_res["snapshot_uri"]))
+
+            ok_sync, _ = cctv_troubleshoot.sync_onvif_time_for_camera("192.168.1.64", username="admin", password="pw")
+            self.assertTrue(ok_sync)
+
+            ok_reb, reb_msg = cctv_troubleshoot.reboot_onvif_camera("192.168.1.64", username="admin", password="pw")
+            self.assertTrue(ok_reb)
+            self.assertEqual(reb_msg, "Rebooting")
+
+    def test_baseline_diff_and_ip_plan_builder(self) -> None:
+        base = [
+            {"ip": "192.168.1.10", "mac": "AA:AA:AA:AA:AA:01", "vendor": "Hikvision", "ports": [80, 554]},
+            {"ip": "192.168.1.11", "mac": "AA:AA:AA:AA:AA:02", "vendor": "Hikvision", "ports": [80, 554]},
+            {"ip": "192.168.1.12", "mac": "AA:AA:AA:AA:AA:03", "vendor": "Dahua", "ports": [80, 37777]},
+        ]
+        curr = [
+            {"ip": "192.168.1.10", "mac": "AA:AA:AA:AA:AA:01", "vendor": "Hikvision", "ports": [80, 554]},
+            {"ip": "192.168.1.12", "mac": "BB:BB:BB:BB:BB:99", "vendor": "Unknown", "ports": [80, 37777]},
+            {"ip": "192.168.1.25", "mac": "CC:CC:CC:CC:CC:01", "vendor": "Intel", "ports": [22]},
+        ]
+        diff = planning_tools.compute_baseline_diff(base, curr, compare_ports=True)
+        self.assertTrue(diff.has_changes)
+        self.assertEqual([h["ip"] for h in diff.missing], ["192.168.1.11"])
+        self.assertEqual([h["ip"] for h in diff.new], ["192.168.1.25"])
+        self.assertEqual(len(diff.mac_changed), 1)
+        self.assertEqual(diff.unchanged_count, 1)
+
+        plan, warn = planning_tools.build_ip_allocation_plan(
+            subnet_cidr="192.168.1.0/28",
+            used_ips={"192.168.1.10", "192.168.1.12"},
+            nvr_count=1,
+            camera_count=1,
+            start_ip="192.168.1.10",
+            gateway_ip="192.168.1.1",
+            avoid_ips={"192.168.1.11"},
+        )
+        self.assertIsNone(warn)
+        self.assertEqual([(r["device"], r["ip"]) for r in plan], [
+            ("NVR-01", "192.168.1.13"),
+            ("CAM-01", "192.168.1.14"),
+        ])
+
+        plan_short, warn_short = planning_tools.build_ip_allocation_plan(
+            subnet_cidr="192.168.1.0/28",
+            used_ips={"192.168.1.10", "192.168.1.12"},
+            nvr_count=1,
+            camera_count=2,
+            start_ip="192.168.1.10",
+            avoid_ips={"192.168.1.11"},
+        )
+        self.assertIsNotNone(warn_short)
+        self.assertEqual(len(plan_short), 2)
+
+    def test_mtu_traceroute_iperf3_and_cli_flags(self) -> None:
+        # Simulasikan path MTU = 1492 (PPPoE)
+        with (
+            mock.patch.object(
+                net_troubleshoot,
+                "_ping_payload_df",
+                side_effect=lambda _t, size: size <= 1464,
+            ),
+            mock.patch.object(net_troubleshoot, "run_ping", return_value=(True, 2.0)),
+        ):
+            self.assertEqual(net_troubleshoot.discover_path_mtu("10.0.0.1"), 1492)
+
+        tr_out = "traceroute to 10.10.20.5 (10.10.20.5), 15 hops max\n 1  192.168.1.1  1.12 ms  1.05 ms\n 2  * * *\n 3  10.10.20.5  4.50 ms\n"
+        hops = net_troubleshoot.parse_traceroute_output(tr_out)
+        self.assertEqual(len(hops), 3)
+        self.assertEqual(hops[0]["ip"], "192.168.1.1")
+        self.assertEqual(hops[1]["rtt"], "Timeout")
+
+        iperf_json = '{"end":{"sum_sent":{"bits_per_second":942000000,"retransmits":0},"sum_received":{"bits_per_second":941000000}}}'
+        ip_res = net_troubleshoot.parse_iperf3_json(iperf_json)
+        self.assertTrue(ip_res["ok"])
+        self.assertEqual(ip_res["sent_mbps"], 942.0)
+
+        parser = cli_main.build_arg_parser()
+        args = parser.parse_args(["--quick", "192.168.1.0/24", "--export", "csv"])
+        with mock.patch.object(ip_scanner, "run_quick_scan") as mock_quick:
+            rc = cli_main.run_cli_mode(args)
+        self.assertEqual(rc, 0)
+        called_session = mock_quick.call_args.args[0]
+        self.assertTrue(called_session.non_interactive)
+        self.assertEqual(called_session.auto_export_fmt, "csv")
+        self.assertEqual(mock_quick.call_args.kwargs["target_cidr"], "192.168.1.0/24")
 
     def test_lldp_tlv_parser_vlan_and_poe(self) -> None:
         def tlv(t: int, val: bytes) -> bytes:
@@ -510,7 +637,7 @@ class SessionAndExporterTests(unittest.TestCase):
         )
         self.assertTrue(ip_scanner._has_closed_tcp_reply(xml_closed))
         self.assertEqual(
-            security_audit._derive_media_service_url("http://192.168.1.64:8080/onvif/Device_Service"),
+            onvif_client.derive_media_service_url("http://192.168.1.64:8080/onvif/Device_Service"),
             "http://192.168.1.64:8080/onvif/media_service",
         )
 
@@ -683,6 +810,178 @@ class SessionAndExporterTests(unittest.TestCase):
         ):
             # Tidak boleh melempar KeyboardInterrupt keluar loop
             cli_main.run_interactive_loop()
+
+
+class LanMonitorAndLabGatewayTests(unittest.TestCase):
+    def test_system_oui_table_and_device_category(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            oui_file = Path(tmpdir) / "nmap-mac-prefixes"
+            oui_file.write_text("# comment\nAABBCC Test Vendor Inc\n001122 Apple Test\n", encoding="utf-8")
+            network.load_system_oui_prefixes.cache_clear()
+            try:
+                with mock.patch.object(network, "SYSTEM_OUI_CANDIDATE_PATHS", (oui_file,)):
+                    self.assertEqual(network.lookup_oui_vendor("aa-bb-cc-11-22-33"), "Test Vendor Inc")
+                    # Prioritas Hikvision dari KNOWN_OUI_PREFIXES harus tetap terjaga
+                    self.assertEqual(network.lookup_oui_vendor("28:57:be:aa:bb:cc"), "Hikvision")
+            finally:
+                network.load_system_oui_prefixes.cache_clear()
+
+        self.assertEqual(network.guess_device_category(vendor="Hikvision"), "CCTV / NVR")
+        self.assertEqual(network.guess_device_category(vendor="MikroTik", hostname="gw"), "Router / Switch / AP")
+        self.assertEqual(network.guess_device_category(vendor="", mdns_services=["_googlecast"]), "Smart TV / Media")
+        self.assertEqual(network.guess_device_category(vendor="Apple", hostname="iPhone-Budi"), "Mobile / Apple")
+
+    def test_netbios_and_mdns_wire_parsers(self) -> None:
+        # Bangun query NBSTAT valid dan respon simulasi berisi NAMA-PC + WORKGROUP + MAC
+        q = network.build_nbstat_query(tx_id=0x1234)
+        self.assertIn(b"CKAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", q)
+
+        nb_entries = (
+            b"KASIR-PC       " + bytes([0x00]) + b"\x04\x00"  # unique workstation
+            + b"WORKGROUP      " + bytes([0x1E]) + b"\x84\x00"  # group name
+        )
+        mac_bytes = bytes.fromhex("AABBCCDDEEFF")
+        rdata = bytes([2]) + nb_entries + mac_bytes
+        resp_nb = (
+            b"\x12\x34\x84\x00\x00\x00\x00\x01\x00\x00\x00\x00"
+            + b"\x20CKAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\x00"
+            + b"\x00\x21\x00\x01\x00\x00\x00\x10"
+            + len(rdata).to_bytes(2, "big")
+            + rdata
+        )
+        parsed_nb = network.parse_nbstat_response(resp_nb)
+        self.assertIsNotNone(parsed_nb)
+        assert parsed_nb is not None
+        self.assertEqual(parsed_nb["hostname"], "KASIR-PC")
+        self.assertEqual(parsed_nb["workgroup"], "WORKGROUP")
+        self.assertEqual(parsed_nb["mac"], "AA:BB:CC:DD:EE:FF")
+
+        # Bangun & parse mDNS response berisi PTR + A record
+        mdns_q = network.build_mdns_query(["_airplay._tcp.local"], qtype=12)
+        self.assertTrue(len(mdns_q) > 12)
+        # Answer: macbook.local A 192.168.1.55
+        host_wire = b"\x07macbook\x05local\x00"
+        mdns_resp = (
+            b"\x00\x00\x84\x00\x00\x00\x00\x01\x00\x00\x00\x00"
+            + host_wire
+            + b"\x00\x01\x00\x01\x00\x00\x00\x78\x00\x04\xc0\xa8\x01\x37"
+        )
+        parsed_dns = network.parse_dns_response_packet(mdns_resp)
+        self.assertEqual(parsed_dns["A"], [{"name": "macbook.local", "ip": "192.168.1.55"}])
+
+    def test_live_lan_watcher_reconciliation(self) -> None:
+        tracked: dict[str, lan_monitor.LANWatchEntry] = {}
+        lan_monitor.reconcile_lan_snapshot(
+            tracked,
+            [session.HostRecord(ip="192.168.1.10", mac="AA:AA:AA:AA:AA:01", vendor="Hikvision")],
+            timestamp_str="10:00:00",
+        )
+        self.assertEqual(tracked["192.168.1.10"].status, "ONLINE")
+
+        # Siklus 2: host .10 hilang (OFFLINE), host .20 muncul (BARU)
+        lan_monitor.reconcile_lan_snapshot(
+            tracked,
+            [session.HostRecord(ip="192.168.1.20", mac="BB:BB:BB:BB:BB:02", vendor="Apple")],
+            timestamp_str="10:00:10",
+        )
+        self.assertEqual(tracked["192.168.1.10"].status, "OFFLINE")
+        self.assertEqual(tracked["192.168.1.20"].status, "BARU")
+
+        # Siklus 3: host .10 kembali tetapi dengan MAC berbeda -> MAC BERUBAH!
+        lan_monitor.reconcile_lan_snapshot(
+            tracked,
+            [
+                session.HostRecord(ip="192.168.1.10", mac="CC:CC:CC:CC:CC:03"),
+                session.HostRecord(ip="192.168.1.20", mac="BB:BB:BB:BB:BB:02"),
+            ],
+            timestamp_str="10:00:20",
+        )
+        self.assertEqual(tracked["192.168.1.10"].status, "MAC BERUBAH!")
+        self.assertEqual(tracked["192.168.1.10"].prev_mac, "AA:AA:AA:AA:AA:01")
+        self.assertEqual(tracked["192.168.1.20"].status, "ONLINE")
+
+    def test_arp_guard_detector_and_pin_commands(self) -> None:
+        guard = lan_monitor.ArpGuardMonitor(
+            gateway_ip="192.168.1.1",
+            initial_bindings={"192.168.1.1": "11:22:33:44:55:66", "192.168.1.50": "AA:BB:CC:DD:EE:01"},
+            burst_threshold=4,
+            burst_window_sec=5.0,
+        )
+        # Normal packet
+        self.assertIsNone(guard.process_arp_event(2, "192.168.1.1", "11:22:33:44:55:66", now=1.0))
+        # Gateway spoof
+        alert_gw = guard.process_arp_event(2, "192.168.1.1", "DE:AD:BE:EF:00:01", now=2.0)
+        self.assertIsNotNone(alert_gw)
+        assert alert_gw is not None
+        self.assertEqual(alert_gw.kind, "GATEWAY_SPOOF")
+
+        # IP-MAC flip pada host non-gateway
+        alert_flip = guard.process_arp_event(2, "192.168.1.50", "AA:BB:CC:DD:EE:99", now=2.5)
+        self.assertIsNotNone(alert_flip)
+        assert alert_flip is not None
+        self.assertEqual(alert_flip.kind, "ARP_FLIP")
+
+        # Burst reply threshold (4 reply cepat dari MAC baru)
+        for t in (10.0, 10.2, 10.4):
+            guard.process_arp_event(2, "192.168.1.77", "99:88:77:66:55:44", now=t)
+        alert_burst = guard.process_arp_event(2, "192.168.1.77", "99:88:77:66:55:44", now=10.6)
+        self.assertIsNotNone(alert_burst)
+        assert alert_burst is not None
+        self.assertEqual(alert_burst.kind, "ARP_REPLY_BURST")
+
+        # Command pin & restore
+        self.assertEqual(
+            lan_monitor.build_pin_arp_command("enp3s0", "192.168.1.1", "11-22-33-44-55-66"),
+            ["ip", "neigh", "replace", "192.168.1.1", "lladdr", "11:22:33:44:55:66", "dev", "enp3s0", "nud", "permanent"],
+        )
+        self.assertEqual(
+            lan_monitor.build_unpin_arp_command("enp3s0", "192.168.1.1", "11:22:33:44:55:66"),
+            ["ip", "neigh", "replace", "192.168.1.1", "lladdr", "11:22:33:44:55:66", "dev", "enp3s0", "nud", "reachable"],
+        )
+
+    def test_lab_gateway_nft_and_tc_builders_and_cleanup(self) -> None:
+        nft_cmds = lab_gateway.build_nft_isolation_cmds("192.168.10.55")
+        self.assertIn(["nft", "add", "table", "inet", "cctvtools_lab"], nft_cmds)
+        self.assertEqual(nft_cmds[-1][0:6], ["nft", "add", "rule", "inet", "cctvtools_lab", "forward"])
+
+        tc_cmds = lab_gateway.build_tc_ratelimit_cmds("enp3s0", "192.168.10.55", rate_kbps=512, class_minor=10)
+        self.assertEqual(
+            tc_cmds[0],
+            ["tc", "qdisc", "replace", "dev", "enp3s0", "root", "handle", "1:", "htb", "default", "0"],
+        )
+        self.assertIn("512kbit", tc_cmds[1])
+        with self.assertRaises(ValueError):
+            lab_gateway.build_tc_ratelimit_cmds("lo", "192.168.10.55", rate_kbps=512)
+
+        st = session.SessionState(lab_nft_active=True, active_lab_tc_ifaces={"enp3s0"}, initial_ip_forward="0")
+        with (
+            mock.patch.object(lab_gateway.shutil, "which", return_value="/usr/bin/tool"),
+            mock.patch.object(lab_gateway.subprocess, "run", return_value=mock.Mock(returncode=0, stdout="", stderr="")),
+            mock.patch.object(lab_gateway, "set_ip_forward_state", return_value=(True, "IPv4 forwarding diatur ke 0.")),
+        ):
+            ok, notes = lab_gateway.cleanup_lab_gateway(st)
+        self.assertTrue(ok)
+        self.assertFalse(st.lab_nft_active)
+        self.assertEqual(st.active_lab_tc_ifaces, set())
+        self.assertIsNone(st.initial_ip_forward)
+        self.assertEqual(len(notes), 3)
+
+    def test_new_cli_flags_lan_id_and_arp_guard(self) -> None:
+        parser = cli_main.build_arg_parser()
+        args_lan = parser.parse_args(["--lan-id", "192.168.2.0/24"])
+        with mock.patch.object(lan_monitor, "run_lan_device_identifier") as mock_lan:
+            self.assertEqual(cli_main.run_cli_mode(args_lan), 0)
+        self.assertEqual(mock_lan.call_args.kwargs["target_cidr"], "192.168.2.0/24")
+
+        args_guard = parser.parse_args(["--arp-guard", "wlan0"])
+        with mock.patch.object(lan_monitor, "run_arp_guard") as mock_guard:
+            self.assertEqual(cli_main.run_cli_mode(args_guard), 0)
+        self.assertEqual(mock_guard.call_args.kwargs["iface_name"], "wlan0")
+
+        args_watch = parser.parse_args(["--watch-lan", "192.168.3.0/24"])
+        with mock.patch.object(lan_monitor, "run_live_lan_watcher") as mock_watch:
+            self.assertEqual(cli_main.run_cli_mode(args_watch), 0)
+        self.assertEqual(mock_watch.call_args.kwargs["target_cidr"], "192.168.3.0/24")
 
 
 if __name__ == "__main__":

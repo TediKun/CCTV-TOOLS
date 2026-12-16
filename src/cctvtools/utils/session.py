@@ -120,8 +120,14 @@ class SessionState:
     last_measured_bitrates_kbps: list[float] = field(default_factory=list)
     added_temp_ips: list[AddedIpRecord] = field(default_factory=list)
     interface_snapshots: dict[str, InterfaceSnapshot] = field(default_factory=dict)
+    pinned_arp_entries: list[tuple[str, str, str]] = field(default_factory=list)
+    active_lab_tc_ifaces: set[str] = field(default_factory=set)
+    lab_nft_active: bool = False
+    initial_ip_forward: Optional[str] = None
     report_sections: list[SessionReportSection] = field(default_factory=list)
     gemini_key_index: int = 0
+    non_interactive: bool = False
+    auto_export_fmt: Optional[str] = None
 
     def record_section(
         self,

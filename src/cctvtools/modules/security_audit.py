@@ -3,11 +3,7 @@
 from __future__ import annotations
 
 import ipaddress
-import urllib.error
 import urllib.parse
-import urllib.request
-import xml.etree.ElementTree as ET
-from typing import Optional
 
 from rich import box
 from rich.table import Table
@@ -21,6 +17,14 @@ from cctvtools.utils.nmap_parser import (
     parse_ssl_enum_ciphers,
     parse_upnp_info,
     run_nmap_xml,
+)
+from cctvtools.utils.onvif_client import (
+    build_soap_envelope,
+    derive_media_service_url,
+    extract_xml_text_by_tag,
+    parse_onvif_profile_tokens,
+    post_onvif_soap,
+    soap_is_unauthorized,
 )
 from cctvtools.utils.session import HostRecord, SessionState
 from cctvtools.utils.ui import (
@@ -138,40 +142,35 @@ def _extract_onvif_stream_uris_noauth(
 
     Mengembalikan (status_penilaian: 'AMAN'|'BERISIKO'|'N/A', list_rtsp_paths, catatan_detail).
     """
-    profiles_soap = (
-        '<?xml version="1.0" encoding="utf-8"?>'
-        '<s:Envelope xmlns:s="http://www.w3.org/2003/05/soap-envelope" '
-        'xmlns:trt="http://www.onvif.org/ver10/media/wsdl">'
-        "<s:Body><trt:GetProfiles/></s:Body>"
-        "</s:Envelope>"
+    profiles_soap = build_soap_envelope(
+        "<trt:GetProfiles/>",
+        extra_namespaces='xmlns:trt="http://www.onvif.org/ver10/media/wsdl"',
     )
-    code, body = _post_soap(media_url, profiles_soap, timeout=timeout)
-    if code in (401, 403) or _soap_is_unauthorized(body):
+    code, body = post_onvif_soap(media_url, profiles_soap, timeout=timeout)
+    if code in (401, 403) or soap_is_unauthorized(body):
         return "AMAN", [], f"GetProfiles ditolak ({code or 'SOAP NotAuthorized'})"
     if code != 200 or "Profiles" not in body:
         return "N/A", [], f"Media service tidak merespons ({code or body})"
 
-    tokens = _parse_onvif_profile_tokens(body)
+    tokens = parse_onvif_profile_tokens(body)
     if not tokens:
         return "BERISIKO", [], "GetProfiles mengembalikan 200 OK tanpa login!"
 
-    # Coba ambil GetStreamUri untuk profile pertama tanpa auth
-    stream_soap = (
-        '<?xml version="1.0" encoding="utf-8"?>'
-        '<s:Envelope xmlns:s="http://www.w3.org/2003/05/soap-envelope" '
-        'xmlns:trt="http://www.onvif.org/ver10/media/wsdl" '
-        'xmlns:tt="http://www.onvif.org/ver10/schema">'
-        "<s:Body><trt:GetStreamUri>"
+    stream_soap = build_soap_envelope(
+        "<trt:GetStreamUri>"
         "<trt:StreamSetup><tt:Stream>RTP-Unicast</tt:Stream>"
         "<tt:Transport><tt:Protocol>RTSP</tt:Protocol></tt:Transport></trt:StreamSetup>"
         f"<trt:ProfileToken>{tokens[0]}</trt:ProfileToken>"
-        "</trt:GetStreamUri></s:Body>"
-        "</s:Envelope>"
+        "</trt:GetStreamUri>",
+        extra_namespaces=(
+            'xmlns:trt="http://www.onvif.org/ver10/media/wsdl" '
+            'xmlns:tt="http://www.onvif.org/ver10/schema"'
+        ),
     )
-    s_code, s_body = _post_soap(media_url, stream_soap, timeout=timeout)
+    s_code, s_body = post_onvif_soap(media_url, stream_soap, timeout=timeout)
     rtsp_paths: list[str] = []
-    if s_code == 200 and not _soap_is_unauthorized(s_body):
-        uri = _extract_xml_text_by_tag(s_body, "Uri")
+    if s_code == 200 and not soap_is_unauthorized(s_body):
+        uri = extract_xml_text_by_tag(s_body, "Uri")
         if uri and uri.lower().startswith("rtsp://"):
             parsed = urllib.parse.urlparse(uri)
             parsed_path = parsed.path or "/"
@@ -179,78 +178,9 @@ def _extract_onvif_stream_uris_noauth(
                 parsed_path = f"{parsed_path}?{parsed.query}"
             rtsp_paths.append(parsed_path)
             return "BERISIKO", rtsp_paths, f"GetProfiles & GetStreamUri terbuka tanpa auth ({parsed_path})"
-    if s_code in (401, 403) or _soap_is_unauthorized(s_body):
+    if s_code in (401, 403) or soap_is_unauthorized(s_body):
         return "PERINGATAN", [], "GetProfiles terbuka tanpa auth, namun GetStreamUri meminta login"
     return "BERISIKO", [], "GetProfiles mengembalikan 200 OK tanpa login"
-
-
-def _post_soap(url: str, payload: str, timeout: float = 3.0) -> tuple[Optional[int], str]:
-    """Kirim request SOAP POST ke endpoint ONVIF."""
-    req = urllib.request.Request(
-        url,
-        data=payload.encode("utf-8"),
-        headers={
-            "Content-Type": "application/soap+xml; charset=utf-8",
-            "User-Agent": "cctvtools/1.0",
-        },
-        method="POST",
-    )
-    try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            return resp.status, resp.read(65536).decode("utf-8", errors="ignore")
-    except urllib.error.HTTPError as exc:
-        body = exc.read(16384).decode("utf-8", errors="ignore")
-        return exc.code, body
-    except (urllib.error.URLError, TimeoutError, OSError) as exc:
-        return None, str(exc)
-
-
-def _soap_is_unauthorized(body: str) -> bool:
-    """Deteksi apakah body SOAP Fault menandakan penolakan autentikasi."""
-    low = body.lower()
-    return any(
-        token in low
-        for token in ("notauthorized", "unauthorized", "authentication", "securityerror", "401")
-    )
-
-
-def _parse_onvif_profile_tokens(xml_text: str) -> list[str]:
-    """Ambil atribut token dari elemen Profiles pada respons GetProfiles."""
-    tokens: list[str] = []
-    try:
-        root = ET.fromstring(xml_text)
-    except ET.ParseError:
-        return tokens
-    for elem in root.iter():
-        if elem.tag.split("}", 1)[-1] == "Profiles":
-            tok = elem.get("token")
-            if tok:
-                tokens.append(tok)
-    return tokens
-
-
-def _extract_xml_text_by_tag(xml_text: str, tag_name: str) -> str:
-    """Ambil isi teks elemen pertama berdasarkan nama tag tanpa namespace."""
-    try:
-        root = ET.fromstring(xml_text)
-    except ET.ParseError:
-        return ""
-    for elem in root.iter():
-        if elem.tag.split("}", 1)[-1] == tag_name and elem.text:
-            return elem.text.strip()
-    return ""
-
-
-def _derive_media_service_url(device_url: str) -> str:
-    """Turunkan URL ONVIF media_service secara aman dari URL device_service."""
-    parsed = urllib.parse.urlparse(device_url)
-    if "device_service" in parsed.path.lower():
-        new_path = parsed.path.replace("device_service", "media_service").replace(
-            "Device_Service", "media_service"
-        )
-        if new_path != parsed.path:
-            return urllib.parse.urlunparse(parsed._replace(path=new_path))
-    return urllib.parse.urlunparse(parsed._replace(path="/onvif/media_service"))
 
 
 def probe_onvif_auth(ip: str, known_xaddrs: str = "") -> tuple[str, str, str, list[str]]:
@@ -258,12 +188,9 @@ def probe_onvif_auth(ip: str, known_xaddrs: str = "") -> tuple[str, str, str, li
 
     Mengembalikan (status_penilaian, endpoint_diuji, keterangan, discovered_rtsp_paths).
     """
-    dev_info_soap = (
-        '<?xml version="1.0" encoding="utf-8"?>'
-        '<s:Envelope xmlns:s="http://www.w3.org/2003/05/soap-envelope" '
-        'xmlns:tds="http://www.onvif.org/ver10/device/wsdl">'
-        "<s:Body><tds:GetDeviceInformation/></s:Body>"
-        "</s:Envelope>"
+    dev_info_soap = build_soap_envelope(
+        "<tds:GetDeviceInformation/>",
+        extra_namespaces='xmlns:tds="http://www.onvif.org/ver10/device/wsdl"',
     )
 
     candidate_urls: list[str] = []
@@ -276,21 +203,19 @@ def probe_onvif_auth(ip: str, known_xaddrs: str = "") -> tuple[str, str, str, li
     candidate_urls = list(dict.fromkeys(candidate_urls))
 
     for url in candidate_urls:
-        code, body = _post_soap(url, dev_info_soap, timeout=2.5)
+        code, body = post_onvif_soap(url, dev_info_soap, timeout=2.5)
         if code is None:
             continue
 
-        media_url = _derive_media_service_url(url)
+        media_url = derive_media_service_url(url)
 
-        if code in (401, 403) or _soap_is_unauthorized(body):
-            # Pastikan media service juga terkunci
+        if code in (401, 403) or soap_is_unauthorized(body):
             m_status, discovered_paths, m_note = _extract_onvif_stream_uris_noauth(media_url, timeout=2.5)
             if m_status == "BERISIKO":
                 return "BERISIKO", media_url, m_note, discovered_paths
             return "AMAN", url, f"GetDeviceInformation wajib login (HTTP {code or 'SOAP Fault'})", discovered_paths
 
         if code == 200 and ("GetDeviceInformationResponse" in body or "Manufacturer" in body or "Model" in body):
-            # Beberapa kamera mengizinkan DeviceInfo di level pre-auth; verifikasi GetProfiles/GetStreamUri
             m_status, discovered_paths, m_note = _extract_onvif_stream_uris_noauth(media_url, timeout=2.5)
             if m_status == "BERISIKO":
                 return "BERISIKO", media_url, f"DeviceInfo & {m_note}", discovered_paths

@@ -20,6 +20,9 @@ PACMAN_PKGS=(
 )
 OPTIONAL_PKGS=(
     ffmpeg
+    traceroute
+    iperf3
+    nftables
 )
 
 echo "========================================="
@@ -56,7 +59,7 @@ fi
 if command -v pacman >/dev/null 2>&1; then
     for pkg in "${OPTIONAL_PKGS[@]}"; do
         if ! pacman -Qi "$pkg" >/dev/null 2>&1; then
-            echo "[*] Paket opsional '$pkg' belum terpasang (dipakai untuk inspeksi ffprobe & snapshot JPG di Modul 6)."
+            echo "[*] Paket opsional '$pkg' belum terpasang (untuk fitur tambahan Modul 6 / Modul 24)."
             read -r -p "Instal paket opsional '$pkg' juga? [y/N]: " opt_ans
             if [[ "${opt_ans:-N}" =~ ^[Yy]$ ]]; then
                 sudo pacman -S --needed "$pkg"
