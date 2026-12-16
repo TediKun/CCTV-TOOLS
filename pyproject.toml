@@ -1,0 +1,23 @@
+[build-system]
+requires = ["setuptools>=68.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "cctvtools"
+version = "1.0.0"
+description = "All-in-one CLI toolkit untuk teknisi CCTV jaringan di Arch Linux"
+readme = "README.md"
+requires-python = ">=3.10"
+authors = [
+    { name = "CCTV Tools Field Engineering" }
+]
+dependencies = [
+    "rich>=13.7.0",
+    "scapy>=2.5.0",
+]
+
+[project.scripts]
+cctvtools = "cctvtools.main:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]

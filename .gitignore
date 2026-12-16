@@ -1,0 +1,40 @@
+# Environment & Secrets (jangan pernah commit API key)
+.env
+.env.*
+!.env.example
+gemini.json
+gemini_keys.json
+
+# Python & Packaging
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.eggs/
+dist/
+build/
+.venv/
+venv/
+ENV/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# Laporan & Snapshot Hasil Tool
+cctvtools_reports/
+cctvtools_*.csv
+cctvtools_*.txt
+cctvtools_BAST_*.md
+cctvtools_BAST_*.html
+snapshot_*.jpg
+
+# Editor & OS
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+.DS_Store
+Thumbs.db
