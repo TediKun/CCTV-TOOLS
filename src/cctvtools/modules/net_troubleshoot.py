@@ -26,10 +26,12 @@ from cctvtools.utils.network import (
     get_network_topology,
     ip_sort_key,
     lookup_oui_vendor,
+    normalize_mac,
     require_binaries,
     run_arping,
     run_ping,
     select_subnet_target,
+    start_scapy_sniffer,
 )
 from cctvtools.utils.nmap_parser import (
     NmapExecutionError,
@@ -134,7 +136,14 @@ def run_ip_conflict_check(session: SessionState) -> None:
         show_warning("Tidak ada target IP untuk diuji.")
         return
 
-    ip_to_macs = _detect_arp_duplicates(iface.name, target_ips)
+    ip_to_macs = defaultdict(set, _detect_arp_duplicates(iface.name, target_ips))
+    if iface.mac and normalize_mac(iface.mac) != "00:00:00:00:00:00":
+        local_mac = normalize_mac(iface.mac)
+        target_set = set(target_ips)
+        for cidr in iface.ipv4_cidrs:
+            local_ip = cidr.split("/", 1)[0]
+            if local_ip in target_set:
+                ip_to_macs[local_ip].add(local_mac)
 
     conflicts = {ip: sorted(macs) for ip, macs in ip_to_macs.items() if len(macs) > 1}
 
@@ -188,6 +197,7 @@ def _detect_arp_duplicates(iface_name: str, target_ips: list[str]) -> dict[str, 
     """Kirim beberapa putaran ARP request & tangkap semua balasan unik per IP."""
     ip_to_macs: dict[str, set[str]] = defaultdict(set)
     target_set = set(target_ips)
+    used_scapy = False
 
     try:
         from scapy.all import ARP, AsyncSniffer, Ether, sendp  # type: ignore
@@ -201,8 +211,7 @@ def _detect_arp_duplicates(iface_name: str, target_ips: list[str]) -> dict[str, 
                     if psrc in target_set and hwsrc and hwsrc != "00:00:00:00:00:00":
                         ip_to_macs[psrc].add(hwsrc)
 
-        sniffer = AsyncSniffer(iface=iface_name, filter="arp", prn=on_arp, store=False)
-        sniffer.start()
+        sniffer = start_scapy_sniffer(AsyncSniffer, iface_name, on_arp, bpf_filter="arp")
         try:
             with console.status(
                 f"[cyan]Mengirim ARP duplicate probe ke {len(target_ips)} IP via {iface_name}...[/cyan]",
@@ -215,19 +224,30 @@ def _detect_arp_duplicates(iface_name: str, target_ips: list[str]) -> dict[str, 
                         sendp(frames[idx : idx + 64], iface=iface_name, verbose=0)
                         time.sleep(0.05)
                     time.sleep(0.45)
+            used_scapy = True
         finally:
-            if sniffer.running:
-                sniffer.stop()
-    except ImportError:
-        # Fallback arping jika scapy tidak tersedia
-        with console.status(f"[cyan]Menjalankan arping -D ke {len(target_ips)} IP...[/cyan]"):
-            for ip in target_ips:
-                _, macs = run_arping(ip, interface=iface_name, count=2, timeout=1, duplicate_check=True)
-                for m in macs:
-                    ip_to_macs[ip].add(m)
+            if getattr(sniffer, "running", False):
+                try:
+                    sniffer.stop()
+                except Exception:
+                    pass
+    except Exception as exc:
+        if not isinstance(exc, ImportError):
+            show_warning(f"Sniffer raw Scapy tidak dapat dipakai ({exc}); beralih ke probe paralel arping -D.")
 
-    # Verifikasi tambahan dengan arping -D untuk IP tunggal atau IP yang mencurigakan
-    if len(target_ips) <= 5:
+        def _probe_arping(ip: str) -> tuple[str, list[str]]:
+            _, macs = run_arping(ip, interface=iface_name, count=2, timeout=1, duplicate_check=True)
+            return ip, macs
+
+        workers = max(1, min(16, len(target_ips)))
+        with console.status(f"[cyan]Menjalankan arping -D paralel ke {len(target_ips)} IP...[/cyan]"):
+            with ThreadPoolExecutor(max_workers=workers) as pool:
+                for ip, macs in pool.map(_probe_arping, target_ips):
+                    for m in macs:
+                        ip_to_macs[ip].add(m)
+
+    # Verifikasi tambahan dengan arping -D untuk IP target sedikit jika tadinya memakai Scapy
+    if used_scapy and len(target_ips) <= 5:
         for ip in target_ips:
             _, macs = run_arping(ip, interface=iface_name, count=2, timeout=1, duplicate_check=True)
             for m in macs:

@@ -1108,5 +1108,68 @@ class LanMonitorAndLabGatewayTests(unittest.TestCase):
         close_spy.assert_called_once()
 
 
+    def test_start_scapy_sniffer_bpf_fallback_and_ip_conflict_resilience(self) -> None:
+        from cctvtools.modules import net_troubleshoot
+
+        seen_kwargs: list[dict[str, object]] = []
+
+        class _BpfFailSniffer:
+            def __init__(self, **kwargs: object) -> None:
+                self.kwargs = kwargs
+                self.running = False
+                seen_kwargs.append(kwargs)
+
+            def start(self) -> None:
+                if "filter" in self.kwargs:
+                    raise RuntimeError("cannot set filter: failed to compile filter expression 'arp'")
+                self.running = True
+
+            def stop(self) -> None:
+                self.running = False
+
+        sniffer = network.start_scapy_sniffer(
+            _BpfFailSniffer,
+            iface_name="wlan0",
+            prn=lambda _pkt: None,
+            bpf_filter="arp",
+        )
+        self.assertTrue(getattr(sniffer, "running"))
+        self.assertEqual(len(seen_kwargs), 2)
+        self.assertEqual(seen_kwargs[0].get("filter"), "arp")
+        self.assertNotIn("filter", seen_kwargs[1])
+
+        # Simulasikan kegagalan total scapy pada Modul 7 -> fallback arping paralel tanpa crash
+        fake_scapy_pkg = types.ModuleType("scapy")
+        fake_scapy_all = types.ModuleType("scapy.all")
+
+        class _BrokenSniffer:
+            def __init__(self, **_kwargs: object) -> None:
+                self.running = False
+
+            def start(self) -> None:
+                raise RuntimeError("raw socket failed")
+
+        fake_scapy_all.ARP = object  # type: ignore[attr-defined]
+        fake_scapy_all.Ether = object  # type: ignore[attr-defined]
+        fake_scapy_all.AsyncSniffer = _BrokenSniffer  # type: ignore[attr-defined]
+        fake_scapy_all.sendp = lambda *_a, **_k: None  # type: ignore[attr-defined]
+        fake_scapy_pkg.all = fake_scapy_all  # type: ignore[attr-defined]
+
+        with (
+            mock.patch.dict(sys.modules, {"scapy": fake_scapy_pkg, "scapy.all": fake_scapy_all}),
+            mock.patch.object(
+                net_troubleshoot,
+                "run_arping",
+                return_value=(True, ["AA:BB:CC:DD:EE:01", "AA:BB:CC:DD:EE:02"]),
+            ),
+            mock.patch.object(net_troubleshoot, "show_warning"),
+        ):
+            dups = net_troubleshoot._detect_arp_duplicates("wlan0", ["192.168.1.50"])
+        self.assertEqual(
+            dups["192.168.1.50"],
+            {"AA:BB:CC:DD:EE:01", "AA:BB:CC:DD:EE:02"},
+        )
+
+
 if __name__ == "__main__":
     unittest.main()

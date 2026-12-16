@@ -12,7 +12,7 @@ import subprocess
 from dataclasses import dataclass, field
 from functools import lru_cache
 from pathlib import Path
-from typing import Optional
+from typing import Callable, Optional
 
 from rich import box
 from rich.table import Table
@@ -1193,3 +1193,32 @@ def parse_dns_response_packet(packet: bytes) -> dict[str, list[dict[str, str]]]:
             if txt_parts:
                 result["TXT"].append({"name": rr_name, "txt": ", ".join(txt_parts)})
     return result
+
+
+def start_scapy_sniffer(
+    sniffer_cls: Callable[..., object],
+    iface_name: str,
+    prn: Callable[[object], None],
+    bpf_filter: Optional[str] = "arp",
+) -> object:
+    """Mulai Scapy AsyncSniffer dengan fallback otomatis tanpa BPF filter bila compile BPF gagal."""
+    attempts: list[Optional[str]] = [bpf_filter, None] if bpf_filter else [None]
+    last_exc: Optional[Exception] = None
+    for current_filter in attempts:
+        sniffer: object = None
+        try:
+            kwargs: dict[str, object] = {"iface": iface_name, "prn": prn, "store": False}
+            if current_filter:
+                kwargs["filter"] = current_filter
+            sniffer = sniffer_cls(**kwargs)
+            sniffer.start()  # type: ignore[attr-defined]
+            return sniffer
+        except Exception as exc:
+            last_exc = exc
+            if sniffer is not None and getattr(sniffer, "running", False):
+                try:
+                    sniffer.stop()  # type: ignore[attr-defined]
+                except Exception:
+                    pass
+    assert last_exc is not None
+    raise last_exc

@@ -33,6 +33,7 @@ from cctvtools.utils.network import (
     resolve_local_ptr,
     run_arping,
     select_subnet_target,
+    start_scapy_sniffer,
 )
 from cctvtools.utils.nmap_parser import NmapExecutionError, parse_nmap_hosts, run_nmap_xml
 from cctvtools.utils.session import HostRecord, SessionState
@@ -842,8 +843,7 @@ def _run_passive_arp_guard(session: SessionState, iface_name: str) -> None:
             src_mac = str(getattr(arp_layer, "hwsrc", "") or "")
             monitor.process_arp_event(op=op, src_ip=src_ip, src_mac=src_mac)
 
-        sniffer = AsyncSniffer(iface=iface_name, filter="arp", prn=handle_arp, store=False)
-        sniffer.start()
+        sniffer = start_scapy_sniffer(AsyncSniffer, iface_name, handle_arp, bpf_filter="arp")
         with Live(_render_arp_guard_view(monitor, iface_name, mode_label), console=console, refresh_per_second=2) as live:
             loops = 0
             while True:
