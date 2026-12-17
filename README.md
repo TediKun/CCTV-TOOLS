@@ -130,11 +130,17 @@ Dirancang khusus untuk kebutuhan lapangan:
 - **Cara Kerja:** Meminta IP atau CIDR tujuan yang seharusnya terisolasi, lalu melakukan: (1) TCP Connect scan ke port sensitif (`22, 80, 443, 445, 3389` via `nmap -sT -Pn`) dan (2) uji ICMP Ping (`-sn -PE`). Hasil diklasifikasikan menjadi **`TERISOLASI`** (aman), **`ISOLASI PARSIAL (ICMP Tembus)`**, atau **`TEMBUS`** (ada port TCP yang dapat diakses).
 - **Ekspor:** CSV / TXT status keterjangkauan tiap port/protokol.
 
-### `[17]` Discovery Vendor (Hikvision SADP & Dahua) `[B]`
-- **Fungsi:** Mendeteksi kamera Hikvision dan Dahua langsung di Layer 2—termasuk kamera baru keluar dus yang **belum diaktivasi**, **ONVIF masih mati**, atau **berbeda IP subnet**.
+### `[17]` Discovery Vendor (SADP Pro Hikvision & Dahua) `[B]`
+- **Fungsi:** Pengganti penuh utilitas **Hikvision SADP** versi desktop di terminal Linux + dukungan **Dahua DHDiscover**, mencakup discovery multi-kanal (termasuk kamera beda subnet / belum aktivasi / tanpa IPv4), inspektor 28-field, aktivasi awal kamera baru, dan konfigurasi IP.
+- **Kebutuhan:** Socket UDP/TCP standar Linux; opsional `openssl` (pertukaran kunci RSA/AES SADP multicast saat aktivasi/ubah IP) dan hak akses `root`/`CAP_NET_RAW` untuk kanal raw Layer-2 `0x8033`.
 - **CLI Cepat:** `cctvtools --vendor [IFACE]`.
-- **Cara Kerja:** Membuka socket UDP terikat ke interface terpilih dan mengirim probe broadcast/multicast protokol proprietary **Hikvision SADP (`UDP 37020`)** serta **Dahua DHDiscover (`UDP 37810`)**. Menampilkan tipe protokol, IP kamera, MAC address, model/tipe, **Serial Number**, **Versi Firmware**, dan **Status Aktivasi** (`Aktif` / `Belum Aktivasi`), lalu menyimpan data ke cache sesi.
-- **Ekspor:** CSV / TXT inventaris vendor SADP & Dahua.
+- **Detail Kanal & Sub-menu Konsol SADP Pro:**
+  - **`[1]` Scan Multi-Kanal Lengkap:** Mengirim probe serentak ke 4 kanal SADP (`239.255.255.250:37020` `inquiry` & `ResponseMode=2`, `255.255.255.255:37020`, `239.255.255.251:47020` `inquiry_v32`, IPv6 `FF02::C:37020`, serta frame Ethernet raw Layer-2 **`EtherType 0x8033`**) dan **Dahua DHDiscover (`UDP 37810`)**.
+  - **`[2]` Cross-Subnet Active Probe (`CProbe`):** Menguji daftar IP atau subnet CIDR lintas-VLAN via port `80/443/8000/8443` dengan endpoint `/SDK/activateStatus` & `/ISAPI/Security/sessionLogin/capabilities`.
+  - **`[3]` Inspektor Detail 28 Field:** Menampilkan atribut lengkap perangkat ala `ColumnConfig.xml` (`DeviceType`, `DeviceSN`, `IPv4SubnetMask`, `IPv4Gateway`, `DHCP`, `CommandPort`, `HttpPort`, `HttpsPort`, `SDKOverTLSPort`, IPv6, `DSPVersion`, `BootTime`, `SupportHCPlatform`, `EZVIZBindStatus`, `DeviceLock`).
+  - **`[4]` Aktivasi Kamera Hikvision Baru:** Validasi kebijakan password (8–16 karakter, min. 2 kelas karakter), pertukaran kunci RSA+AES (`exchangecode` → `activate`/`activate_v31`) via multicast maupun fallback ISAPI `PUT /ISAPI/System/activate`.
+  - **`[5]` Ubah Parameter Jaringan:** Mengubah `IPv4Address`, `Subnet Mask`, `Gateway`, `DHCP`, `CommandPort`, dan `HttpPort` dengan autentikasi password perangkat saat ini via SADP multicast `update` (bekerja meski kamera berada di segmen IP berbeda) atau fallback ISAPI HTTP Digest.
+- **Ekspor:** CSV / TXT inventaris lengkap 12 kolom vendor ke `~/cctvtools_reports/`.
 
 ### `[18]` Audit Sinkronisasi Jam Kamera (NTP) `[B]`
 - **Fungsi:** Menemukan kamera yang jam internalnya melenceng (*time drift*), yang kerap menyebabkan timeline playback rekaman NVR kacau atau sertifikat HTTPS ditolak.

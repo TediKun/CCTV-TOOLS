@@ -36,6 +36,7 @@ OPTIONAL_ARCH_DEPENDENCIES: dict[str, str] = {
     "traceroute": "traceroute",
     "iperf3": "iperf3",
     "nft": "nftables",
+    "openssl": "openssl",
 }
 
 SYSTEM_OUI_CANDIDATE_PATHS: tuple[Path, ...] = (

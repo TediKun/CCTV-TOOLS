@@ -25,6 +25,10 @@ from typing import Optional
 from rich import box
 from rich.table import Table
 
+from cctvtools.modules.sadp_pro import (
+    parse_sadp_response,
+    run_sadp_pro_suite,
+)
 from cctvtools.utils.exporter import (
     export_report,
     finalize_user_file_owner,
@@ -373,14 +377,6 @@ def discover_onvif_devices(
     return [found[ip] for ip in sorted(found.keys(), key=ip_sort_key)]
 
 
-def _build_sadp_probe() -> bytes:
-    """Bangun paket probe XML multicast Hikvision SADP (UDP 37020)."""
-    uid = str(uuid.uuid4()).upper()
-    return f'<?xml version="1.0" encoding="utf-8"?><Probe><Uuid>{uid}</Uuid><Types>inquiry</Types></Probe>'.encode(
-        "utf-8"
-    )
-
-
 def _build_dahua_probe() -> bytes:
     """Bangun paket DHIP DHDiscover.search (UDP 37810)."""
     payload = json.dumps(
@@ -390,49 +386,6 @@ def _build_dahua_probe() -> bytes:
     plen = len(payload)
     header = struct.pack("<IIIII I I I", 0x20, 0x50494844, 0, 0, plen, 0, plen, 0)
     return header + payload
-
-
-def parse_sadp_response(raw: bytes, src_ip: str) -> Optional[dict[str, str]]:
-    """Parse respons XML Hikvision SADP ProbeMatch."""
-    text = raw.decode("utf-8", errors="ignore").strip()
-    if "<" not in text:
-        return None
-    try:
-        root = ET.fromstring(text[text.index("<") :])
-    except ET.ParseError:
-        return None
-
-    def find_tag(tag_name: str) -> str:
-        for el in root.iter():
-            if el.tag.split("}", 1)[-1].lower() == tag_name.lower() and el.text:
-                return el.text.strip()
-        return ""
-
-    ip = find_tag("IPv4Address") or src_ip
-    mac = _normalize_mac(find_tag("MAC")) if find_tag("MAC") else ""
-    model = find_tag("DeviceDescription") or find_tag("DeviceType") or "Hikvision"
-    sn = find_tag("DeviceSN") or "-"
-    fw = find_tag("SoftwareVersion") or "-"
-    activated_raw = find_tag("Activated").lower()
-    if activated_raw == "true":
-        activated = "Aktif"
-    elif activated_raw == "false":
-        activated = "Belum Aktivasi"
-    else:
-        activated = "-"
-
-    if not ip and not mac:
-        return None
-
-    return {
-        "vendor": "Hikvision (SADP)",
-        "ip": ip,
-        "mac": mac,
-        "model": model,
-        "serial": sn,
-        "firmware": fw,
-        "status": activated,
-    }
 
 
 def parse_dahua_discovery_response(raw: bytes, src_ip: str) -> Optional[dict[str, str]]:
@@ -484,111 +437,14 @@ def run_vendor_discovery(
     iface_name: Optional[str] = None,
     listen_sec: Optional[int] = None,
 ) -> None:
-    """Modul 17: Discovery Khusus Vendor (Hikvision SADP & Dahua ConfigTool) di terminal."""
-    show_module_header(
-        "Modul 17: Discovery Vendor (Hikvision SADP & Dahua)",
-        "Menemukan kamera Hikvision (UDP 37020) & Dahua (UDP 37810) termasuk kamera belum aktivasi",
-    )
-
-    iface = choose_interface(session, allow_down=False, prefer_wired=True, explicit_name=iface_name)
-    if iface is None:
-        return
-
-    listen_sec = listen_sec or (5 if session.non_interactive else prompt_int("Durasi pencarian vendor (detik)", 3, 20, default=5))
-
-    sock_sadp = _create_bound_udp_socket(iface.name, iface.primary_ip, broadcast=True)
-    sock_dahua = _create_bound_udp_socket(iface.name, iface.primary_ip, broadcast=True)
-    discovered: dict[tuple[str, str], dict[str, str]] = {}
-
-    try:
-        sadp_probe = _build_sadp_probe()
-        dahua_probe = _build_dahua_probe()
-
-        with console.status(
-            f"[cyan]Mengirim probe SADP (37020) & DHDiscover (37810) lewat {iface.name} ({listen_sec}s)...[/cyan]",
-            spinner="dots",
-        ):
-            for _ in range(2):
-                for target in ((SADP_MULTICAST_ADDR, SADP_PORT), ("255.255.255.255", SADP_PORT)):
-                    try:
-                        sock_sadp.sendto(sadp_probe, target)
-                    except OSError:
-                        pass
-                for target in ((SADP_MULTICAST_ADDR, DAHUA_PORT), ("255.255.255.255", DAHUA_PORT)):
-                    try:
-                        sock_dahua.sendto(dahua_probe, target)
-                    except OSError:
-                        pass
-
-                deadline = time.monotonic() + (listen_sec / 2.0)
-                while time.monotonic() < deadline:
-                    readable, _, _ = select.select([sock_sadp, sock_dahua], [], [], 0.3)
-                    for s in readable:
-                        try:
-                            data, addr = s.recvfrom(65535)
-                        except OSError:
-                            continue
-                        if s is sock_sadp:
-                            parsed = parse_sadp_response(data, addr[0])
-                        else:
-                            parsed = parse_dahua_discovery_response(data, addr[0])
-                        if parsed:
-                            key = (parsed["ip"], parsed["mac"] or parsed["vendor"])
-                            discovered[key] = parsed
-    finally:
-        sock_sadp.close()
-        sock_dahua.close()
-
-    items = sorted(discovered.values(), key=lambda d: ip_sort_key(d["ip"]))
-    if not items:
-        show_warning(
-            "Tidak ada kamera Hikvision/Dahua yang merespons SADP/DHDiscover.\n"
-            "Pastikan perangkat terhubung di segmen Layer-2 yang sama pada switch."
-        )
-        return
-
-    hosts: list[HostRecord] = []
-    table = Table(title=f"Perangkat Vendor Terdeteksi ({len(items)})", box=box.ROUNDED)
-    table.add_column("Protokol", style="cyan")
-    table.add_column("IP Kamera", style="bold green")
-    table.add_column("MAC")
-    table.add_column("Model / Tipe")
-    table.add_column("Serial Number")
-    table.add_column("Firmware")
-    table.add_column("Aktivasi", justify="center")
-
-    export_rows: list[list[str]] = []
-    for d in items:
-        act_styled = (
-            f"[red]{d['status']}[/red]"
-            if "Belum" in d["status"]
-            else (f"[green]{d['status']}[/green]" if d["status"] == "Aktif" else "-")
-        )
-        table.add_row(d["vendor"], d["ip"], d["mac"] or "-", d["model"], d["serial"], d["firmware"], act_styled)
-        export_rows.append([d["vendor"], d["ip"], d["mac"] or "-", d["model"], d["serial"], d["firmware"], d["status"]])
-        hosts.append(
-            HostRecord(
-                ip=d["ip"],
-                mac=d["mac"],
-                vendor=d["vendor"],
-                is_cctv=True,
-                device_hint=f"{d['model']} (SN: {d['serial']}, FW: {d['firmware']})",
-                source="vendor_discovery",
-            )
-        )
-
-    session.update_hosts(hosts, cctv_only=True)
-    console.print()
-    console.print(table)
-
-    export_report(
-        module_name="vendor_discovery",
-        target=iface.name,
-        headers=["Protokol", "IP", "MAC", "Model", "Serial_Number", "Firmware", "Status_Aktivasi"],
-        rows=export_rows,
-        summary_lines=[f"Interface: {iface.name}", f"Total Terdeteksi: {len(items)}"],
-        title="Discovery Vendor (SADP & Dahua)",
+    """Modul 17: SADP Pro Hikvision Multi-Kanal & Dahua DHDiscover."""
+    run_sadp_pro_suite(
         session=session,
+        iface_name=iface_name,
+        listen_sec=listen_sec,
+        dahua_parser=parse_dahua_discovery_response,
+        dahua_probe=_build_dahua_probe(),
+        dahua_port=DAHUA_PORT,
     )
 
 

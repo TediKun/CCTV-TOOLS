@@ -41,5 +41,6 @@ Thumbs.db
 
 # Biner analisis / artefak lokal (jangan ikut ter-push)
 netcut/
+sadp/
 *.apk
 *.exe

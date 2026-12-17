@@ -259,7 +259,7 @@ def render_main_menu() -> None:
         "[bold cyan][B] Troubleshooting CCTV[/bold cyan]\n"
         "  [cyan][ 5][/cyan] ONVIF / Broadcast Discovery (3702)\n"
         "  [cyan][ 6][/cyan] RTSP Stream Check (+ ffprobe & Snapshot)\n"
-        "  [cyan][17][/cyan] Discovery Vendor (Hikvision SADP & Dahua)\n"
+        "  [cyan][17][/cyan] Discovery Vendor (SADP Pro Hikvision & Dahua)\n"
         "  [cyan][18][/cyan] Audit Sinkronisasi Jam Kamera (NTP)\n"
         "  [cyan][23][/cyan] ONVIF Mass Config (Stream URI, Sync Jam, Reboot)\n"
         "\n"

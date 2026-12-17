@@ -137,6 +137,7 @@ from cctvtools.modules import (  # noqa: E402
     lan_monitor,
     net_troubleshoot,
     planning_tools,
+    sadp_pro,
     security_audit,
     segment_sniffer,
 )
@@ -1169,6 +1170,291 @@ class LanMonitorAndLabGatewayTests(unittest.TestCase):
             dups["192.168.1.50"],
             {"AA:BB:CC:DD:EE:01", "AA:BB:CC:DD:EE:02"},
         )
+
+    def test_sadp_pro_l2_frame_checksum_and_parser(self) -> None:
+        import struct
+
+        frame = sadp_pro.build_sadp_l2_inquiry("AA:BB:CC:11:22:33", "192.168.1.50", seq=0x11223344)
+        self.assertEqual(len(frame), 80)
+        self.assertEqual(struct.unpack_from("!H", frame, 12)[0], 0x8033)
+        self.assertEqual(frame[14:18], b"\x21\x02\x01\x42")
+        self.assertEqual(frame[0x18], sadp_pro.SADP_L2_OP_INQUIRY)
+        # Payload inquiry harus ditolak parser respons
+        self.assertIsNone(sadp_pro.parse_sadp_l2_packet(frame))
+
+        # Bangun frame balasan L2 0x8033 lengkap (0x160 byte) ala perangkat Hikvision
+        resp = bytearray(0x160)
+        resp[0:6] = b"\xff" * 6
+        resp[6:12] = b"\x28\x57\xbe\xaa\xbb\xcc"
+        struct.pack_into("!H", resp, 12, 0x8033)
+        resp[14:18] = b"\x21\x02\x01\x42"
+        struct.pack_into("!IBBBB", resp, 18, 0x11223344, 6, 4, sadp_pro.SADP_L2_OP_INQUIRY_RESP, 0)
+        resp[0x1C:0x22] = b"\x28\x57\xbe\xaa\xbb\xcc"
+        resp[0x22:0x26] = bytes([192, 0, 0, 64])
+        resp[0x26:0x2C] = b"\xaa\xbb\xcc\x11\x22\x33"
+        resp[0x34 : 0x34 + 14] = b"DS-6001HC00001"
+        struct.pack_into("!4I", resp, 0x64, 0x0029, 8000, 1, 1)
+        resp[0x74 : 0x74 + 9] = b"REV-HW-10"
+        resp[0xA4 : 0xA4 + 7] = b"V5.7.10"
+        resp[0xD4 : 0xD4 + 7] = b"V4.0.10"
+        resp[0x108:0x10C] = bytes([255, 255, 255, 0])
+        resp[0x12C] = 0
+        resp[0x130:0x134] = bytes([192, 0, 0, 1])
+        struct.pack_into("!H", resp, 0x148, 80)
+        resp[0x150] = 0
+        struct.pack_into("!I", resp, 0x154, 1700000000)
+
+        sadp_zero = bytearray(resp[14 : 14 + 0x42])
+        sadp_zero[12:14] = b"\x00\x00"
+        struct.pack_into("!H", resp, 0x1A, sadp_pro.sadp_l2_checksum(bytes(sadp_zero)))
+
+        rec = sadp_pro.parse_sadp_l2_packet(bytes(resp))
+        self.assertIsNotNone(rec)
+        assert rec is not None
+        self.assertEqual(rec.ip, "192.0.0.64")
+        self.assertEqual(rec.mac, "28:57:BE:AA:BB:CC")
+        self.assertEqual(rec.model, "DS-6001HC")
+        self.assertEqual(rec.serial, "DS-6001HC00001")
+        self.assertEqual(rec.command_port, "8000")
+        self.assertEqual(rec.ipv4_mask, "255.255.255.0")
+        self.assertEqual(rec.ipv4_gateway, "192.0.0.1")
+        self.assertEqual(rec.http_port, "80")
+        self.assertEqual(rec.status, "Belum Aktivasi")
+
+        # Tamper checksum harus menolak paket
+        bad = bytearray(resp)
+        bad[0x1A] ^= 0xFF
+        self.assertIsNone(sadp_pro.parse_sadp_l2_packet(bytes(bad)))
+
+    def test_sadp_pro_multichannel_probes_and_28field_xml_merge(self) -> None:
+        probes = sadp_pro.build_sadp_xml_probes()
+        self.assertEqual(len(probes), 5)
+        self.assertIn((sadp_pro.SADP_MULTICAST_V4, 37020), [(h, p) for h, p, _, _ in probes])
+        self.assertIn((sadp_pro.SADP_LOCAL_MULTICAST_V4, 47020), [(h, p) for h, p, _, _ in probes])
+        self.assertIn((sadp_pro.SADP_MULTICAST_V6, 37020), [(h, p) for h, p, _, _ in probes])
+
+        # Abaikan echo inquiry klien sendiri
+        self.assertIsNone(
+            sadp_pro.parse_sadp_xml_device(
+                b'<?xml version="1.0" encoding="utf-8"?><Probe><Uuid>123</Uuid><Types>inquiry</Types></Probe>',
+                "192.168.1.5",
+            )
+        )
+
+        rich_xml = (
+            b'<?xml version="1.0" encoding="utf-8"?><ProbeMatch>'
+            b"<Uuid>ABCD</Uuid><Types>inquiry</Types>"
+            b"<DeviceType>2827</DeviceType><DeviceDescription>DS-2CD2143G2-I</DeviceDescription>"
+            b"<DeviceSN>DS-2CD2143G2-I20240101AAWR998877</DeviceSN>"
+            b"<CommandPort>8000</CommandPort><HttpPort>80</HttpPort><HttpsPort>443</HttpsPort>"
+            b"<SDKOverTLSPort>8443</SDKOverTLSPort><MAC>28-57-be-11-22-33</MAC>"
+            b"<IPv4Address>192.168.1.64</IPv4Address><IPv4SubnetMask>255.255.255.0</IPv4SubnetMask>"
+            b"<IPv4Gateway>192.168.1.1</IPv4Gateway><IPv4DHCP>false</IPv4DHCP>"
+            b"<SoftwareVersion>V5.7.15</SoftwareVersion><DSPVersion>V7.3</DSPVersion>"
+            b"<BootTime>2026-12-01 08:00:00</BootTime><Activated>false</Activated>"
+            b"<DeviceLock>false</DeviceLock><SupportHCPlatform>true</SupportHCPlatform>"
+            b"<HCPlatformEnable>true</HCPlatformEnable><EZVIZBindStatus>0</EZVIZBindStatus>"
+            b"<Salt>ABCDEF123456</Salt><SecurityVersion>1</SecurityVersion>"
+            b"</ProbeMatch>"
+        )
+        rec = sadp_pro.parse_sadp_xml_device(rich_xml, "192.168.1.64", channel="SADP-Mcast-37020")
+        self.assertIsNotNone(rec)
+        assert rec is not None
+        self.assertEqual(rec.mac, "28:57:BE:11:22:33")
+        self.assertEqual(rec.ipv4_mask, "255.255.255.0")
+        self.assertEqual(rec.ipv4_gateway, "192.168.1.1")
+        self.assertEqual(rec.enhanced_sdk_port, "8443")
+        self.assertEqual(rec.dsp_version, "V7.3")
+        self.assertEqual(rec.ezviz_bind, "0")
+        self.assertEqual(rec.salt, "ABCDEF123456")
+        self.assertFalse(rec.is_activated)
+
+        extra = sadp_pro.SadpDeviceRecord(
+            ip="192.168.1.64",
+            mac="28:57:BE:11:22:33",
+            protocol_channel="ISAPI-Probe:80",
+            ipv6_address="fe80::1",
+        )
+        merged = sadp_pro.merge_sadp_records(rec, extra)
+        self.assertEqual(merged.ipv6_address, "fe80::1")
+        self.assertEqual(merged.serial, "DS-2CD2143G2-I20240101AAWR998877")
+        self.assertEqual(merged.protocol_channel, "SADP-Mcast-37020 + ISAPI-Probe:80")
+
+    def test_sadp_pro_cross_subnet_isapi_and_password_policy(self) -> None:
+        ok, _ = sadp_pro.validate_hikvision_password("Cctv@2026")
+        self.assertTrue(ok)
+        self.assertFalse(sadp_pro.validate_hikvision_password("12345")[0])
+        self.assertFalse(sadp_pro.validate_hikvision_password("aaaaaaaaaa")[0])
+        self.assertFalse(sadp_pro.validate_hikvision_password("admin12345")[0])
+
+        rec = sadp_pro.parse_isapi_probe_responses(
+            "10.10.20.64",
+            80,
+            activate_status_xml='<?xml version="1.0"?><ActivateStatus><Activated>false</Activated></ActivateStatus>',
+            session_cap_xml='<?xml version="1.0"?><SessionLoginCap><sessionID>abc</sessionID><salt>S123</salt></SessionLoginCap>',
+        )
+        self.assertIsNotNone(rec)
+        assert rec is not None
+        self.assertEqual(rec.status, "Belum Aktivasi")
+        self.assertEqual(rec.salt, "S123")
+
+        class _FakeTcpSock:
+            def settimeout(self, _t: float) -> None:
+                return None
+
+            def connect_ex(self, addr: tuple[str, int]) -> int:
+                return 0 if addr[1] == 80 else 111
+
+            def close(self) -> None:
+                return None
+
+        with (
+            mock.patch.object(sadp_pro.socket, "socket", return_value=_FakeTcpSock()),
+            mock.patch.object(
+                sadp_pro,
+                "_http_isapi_request",
+                side_effect=[
+                    (200, "<ActivateStatus><Activated>false</Activated></ActivateStatus>", {}),
+                    (404, "", {}),
+                ],
+            ),
+        ):
+            hits = sadp_pro.probe_cross_subnet_hosts(["10.10.20.64"])
+        self.assertEqual(len(hits), 1)
+        self.assertEqual(hits[0].ip, "10.10.20.64")
+        self.assertEqual(hits[0].status, "Belum Aktivasi")
+
+    def test_sadp_pro_crypto_exchangecode_activate_and_update(self) -> None:
+        import base64
+        import shutil
+        import subprocess
+
+        # Uji enkripsi RSA+AES dengan binary OpenSSL sungguhan jika tersedia di host uji
+        if shutil.which("openssl"):
+            priv_pem, pub_der_b64 = sadp_pro.generate_rsa_keypair_der_b64(bits=1024)
+            pub_der = base64.b64decode(pub_der_b64)
+            chal = b"0123456789ABCDEF"
+            with tempfile.TemporaryDirectory() as tmpdir:
+                pub_path = Path(tmpdir) / "pub.der"
+                pub_path.write_bytes(pub_der)
+                ct = subprocess.run(
+                    [
+                        "openssl",
+                        "pkeyutl",
+                        "-encrypt",
+                        "-pubin",
+                        "-inkey",
+                        str(pub_path),
+                        "-keyform",
+                        "DER",
+                        "-pkeyopt",
+                        "rsa_padding_mode:pkcs1",
+                    ],
+                    input=chal,
+                    capture_output=True,
+                    check=True,
+                ).stdout
+            decrypted_chal = sadp_pro.rsa_decrypt_pkcs1_b64(priv_pem, base64.b64encode(ct).decode("ascii"))
+            self.assertEqual(decrypted_chal, chal)
+
+            enc_pw_b64 = sadp_pro.encrypt_sadp_activate_password(chal, "Cctv@2026")
+            plain_blk = subprocess.run(
+                ["openssl", "enc", "-d", "-aes-128-ecb", "-K", chal.hex(), "-nopad"],
+                input=base64.b64decode(enc_pw_b64),
+                capture_output=True,
+                check=True,
+            ).stdout
+            self.assertEqual(plain_blk[:16], chal)
+            self.assertEqual(plain_blk[16:].rstrip(b"\x00"), b"Cctv@2026")
+
+        tok_legacy, bsalt_legacy = sadp_pro.compute_sadp_password_token("Cctv@2026", salt="")
+        self.assertFalse(bsalt_legacy)
+        self.assertGreater(len(tok_legacy), 10)
+
+        tok_salted, bsalt_salted = sadp_pro.compute_sadp_password_token("Cctv@2026", salt="SALT123")
+        self.assertTrue(bsalt_salted)
+        upd_xml = sadp_pro.build_sadp_update_xml(
+            "28-57-be-11-22-33",
+            tok_salted,
+            b_salt=True,
+            ipv4_address="192.168.1.88",
+            ipv4_mask="255.255.255.0",
+            ipv4_gateway="192.168.1.1",
+            dhcp=False,
+        )
+        self.assertIn(b'<Password bSalt="true">', upd_xml)
+        self.assertIn(b"<IPv4Address>192.168.1.88</IPv4Address>", upd_xml)
+
+        iface = network.InterfaceInfo(name="eth0", operstate="up", is_up=True, ipv4_cidrs=["192.168.1.10/24"])
+        dev = sadp_pro.SadpDeviceRecord(
+            ip="192.0.0.64",
+            mac="28:57:BE:11:22:33",
+            activated="false",
+            status="Belum Aktivasi",
+            raw_fields={"MAC": "28-57-be-11-22-33"},
+        )
+        with (
+            mock.patch.object(sadp_pro, "require_openssl", return_value=True),
+            mock.patch.object(sadp_pro, "generate_rsa_keypair_der_b64", return_value=(b"PRIV", "UFVC")),
+            mock.patch.object(sadp_pro, "rsa_decrypt_pkcs1_b64", return_value=b"A" * 16),
+            mock.patch.object(sadp_pro, "encrypt_sadp_activate_password", return_value="RU5DUFc="),
+            mock.patch.object(
+                sadp_pro,
+                "_send_sadp_transaction",
+                side_effect=[{"Code": "RU5DUkFORD=="}, {"Result": "success"}],
+            ) as mock_tx,
+        ):
+            ok_act, msg_act = sadp_pro.activate_hikvision_device(iface, dev, "Cctv@2026")
+        self.assertTrue(ok_act)
+        self.assertIn("SADP Multicast", msg_act)
+        self.assertIn(b"<MAC>28-57-be-11-22-33</MAC>", mock_tx.call_args_list[0].args[1])
+
+        # Uji fallback ISAPI 401 vs 200 pada modify_hikvision_netparam
+        dev_active = sadp_pro.SadpDeviceRecord(
+            ip="192.168.1.64",
+            mac="28:57:BE:11:22:33",
+            http_port="80",
+            activated="true",
+            status="Aktif",
+        )
+        with (
+            mock.patch.object(sadp_pro, "_send_sadp_transaction", return_value={}),
+            mock.patch.object(sadp_pro, "_http_isapi_request", return_value=(401, "Unauthorized", {})),
+        ):
+            ok_401, msg_401 = sadp_pro.modify_hikvision_netparam(
+                iface,
+                dev_active,
+                "WrongPass!",
+                new_ip="192.168.1.77",
+                new_mask="255.255.255.0",
+                new_gateway="192.168.1.1",
+            )
+        self.assertFalse(ok_401)
+        self.assertIn("401", msg_401)
+
+    def test_modul17_non_interactive_vendor_cli_delegation(self) -> None:
+        iface = network.InterfaceInfo(name="eth0", operstate="up", is_up=True, ipv4_cidrs=["192.168.1.10/24"])
+        sample_rec = sadp_pro.SadpDeviceRecord(
+            ip="192.168.1.64",
+            mac="28:57:BE:11:22:33",
+            model="DS-2CD1023G0E-I",
+            serial="DS-1234",
+            firmware="V5.7.10",
+            activated="false",
+            status="Belum Aktivasi",
+        )
+        st = session.SessionState(non_interactive=True)
+        with (
+            mock.patch.object(sadp_pro, "choose_interface", return_value=iface),
+            mock.patch.object(
+                sadp_pro,
+                "discover_sadp_multichannel",
+                return_value=([sample_rec], [], {"SADP-Mcast-37020": "Aktif"}),
+            ),
+        ):
+            cctv_troubleshoot.run_vendor_discovery(st, iface_name="eth0", listen_sec=2)
+        self.assertEqual(len(st.last_cctv_hosts), 1)
+        self.assertEqual(st.last_cctv_hosts[0].ip, "192.168.1.64")
 
 
 if __name__ == "__main__":
