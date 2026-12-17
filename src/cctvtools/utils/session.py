@@ -3,17 +3,21 @@
 from __future__ import annotations
 
 import os
-import pwd
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 from typing import Optional
 
+try:
+    import pwd
+except ImportError:  # Windows tidak menyediakan modul pwd
+    pwd = None  # type: ignore[assignment]
+
 
 def resolve_real_user_home() -> tuple[Path, Optional[tuple[int, int]]]:
     """Kembalikan home directory user asli & (uid, gid) meski dijalankan via sudo."""
     sudo_user = os.environ.get("SUDO_USER", "").strip()
-    if sudo_user and sudo_user != "root":
+    if pwd is not None and sudo_user and sudo_user != "root":
         try:
             pw = pwd.getpwnam(sudo_user)
             return Path(pw.pw_dir), (pw.pw_uid, pw.pw_gid)
@@ -29,7 +33,7 @@ def apply_user_ownership(path: Path, owner: Optional[tuple[int, int]], mode: Opt
             os.chmod(path, mode)
         except OSError:
             pass
-    if owner is not None:
+    if owner is not None and hasattr(os, "chown"):
         try:
             os.chown(path, owner[0], owner[1])
         except OSError:

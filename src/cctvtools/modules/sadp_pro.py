@@ -526,10 +526,11 @@ def _create_sadp_udp_socket(
                 sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEPORT, 1)
             except OSError:
                 pass
-        try:
-            sock.setsockopt(socket.SOL_SOCKET, socket.SO_BINDTODEVICE, iface.name.encode("utf-8"))
-        except OSError:
-            pass
+        if hasattr(socket, "SO_BINDTODEVICE"):
+            try:
+                sock.setsockopt(socket.SOL_SOCKET, socket.SO_BINDTODEVICE, iface.name.encode("utf-8"))
+            except OSError:
+                pass
 
         if ipv6:
             sock.bind(("::", bind_port))

@@ -163,8 +163,9 @@ def build_arg_parser() -> argparse.ArgumentParser:
 
 
 def ensure_root_privileges() -> None:
-    """Deteksi jika tidak berjalan sebagai root dan eksekusi ulang via sudo."""
-    if os.geteuid() == 0:
+    """Deteksi jika tidak berjalan sebagai root dan eksekusi ulang via sudo (khusus POSIX)."""
+    geteuid = getattr(os, "geteuid", None)
+    if geteuid is None or geteuid() == 0:
         return
 
     console.print("[yellow]Hak akses root diperlukan untuk pemindaian ARP/Layer-2/ethtool. Meminta sudo...[/yellow]")

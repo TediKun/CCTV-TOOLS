@@ -44,3 +44,6 @@ netcut/
 sadp/
 *.apk
 *.exe
+
+# Repository GUI Desktop terpisah
+cctvtools-gui/
