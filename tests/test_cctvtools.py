@@ -132,6 +132,7 @@ from cctvtools import main as cli_main  # noqa: E402
 from cctvtools.modules import (  # noqa: E402
     ai_advisor,
     cctv_troubleshoot,
+    device_cut,
     ip_scanner,
     lab_gateway,
     lan_monitor,
@@ -427,7 +428,7 @@ class SessionAndExporterTests(unittest.TestCase):
             self.assertIn("AMAN / KOSONG", txt_content)
 
     def test_menu_dispatch_complete(self) -> None:
-        self.assertEqual(set(cli_main.MENU_DISPATCH.keys()), set(range(1, 31)))
+        self.assertEqual(set(cli_main.MENU_DISPATCH.keys()), set(range(1, 32)))
 
     def test_onvif_wsse_header_and_mass_config_helpers(self) -> None:
         hdr = onvif_client.build_wsse_header("admin", "Rahasia123")
@@ -1455,6 +1456,149 @@ class LanMonitorAndLabGatewayTests(unittest.TestCase):
             cctv_troubleshoot.run_vendor_discovery(st, iface_name="eth0", listen_sec=2)
         self.assertEqual(len(st.last_cctv_hosts), 1)
         self.assertEqual(st.last_cctv_hosts[0].ip, "192.168.1.64")
+
+    def test_device_cut_parser_identify_and_target_resolution(self) -> None:
+        xml = """<nmaprun><host><status state="up"/><address addr="192.168.1.1" addrtype="ipv4"/>
+        <address addr="EC:E7:C2:FD:C9:71" addrtype="mac" vendor="China Mobile Group Device"/>
+        <hostnames><hostname name="router.lan" type="PTR"/></hostnames></host>
+        <host><status state="up"/><address addr="192.168.1.20" addrtype="ipv4"/>
+        <address addr="28:57:BE:AA:BB:CC" addrtype="mac" vendor="Hangzhou Hikvision"/></host>
+        <host><status state="down"/><address addr="192.168.1.99" addrtype="ipv4"/></host></nmaprun>"""
+        hosts = device_cut.parse_ping_xml(ET.fromstring(xml))
+        self.assertEqual([h.ip for h in hosts], ["192.168.1.1", "192.168.1.20"])
+        self.assertEqual(hosts[0].mac, "ec:e7:c2:fd:c9:71")
+        self.assertEqual(hosts[0].hostname, "router.lan")
+        self.assertEqual(hosts[0].vendor, "China Mobile Group Device")
+
+        ports_xml = """<nmaprun><host><address addr="192.168.1.20" addrtype="ipv4"/><ports>
+        <port portid="554"><state state="open"/></port><port portid="80"><state state="open"/></port>
+        <port portid="22"><state state="closed"/></port></ports></host></nmaprun>"""
+        port_map = device_cut.parse_ports_xml(ET.fromstring(ports_xml))
+        self.assertEqual(port_map["192.168.1.20"], [80, 554])
+
+        cctv = hosts[1]
+        cctv.ports = port_map["192.168.1.20"]
+        cctv.device = device_cut.guess_device(cctv)
+        self.assertEqual(cctv.device, "CCTV/DVR (RTSP)")
+
+        router = hosts[0]
+        router.ports = [80]
+        router.device = device_cut.guess_device(router)
+        self.assertEqual(router.device, "Web (80)")
+
+        self.assertEqual(device_cut.match_hosts(hosts, "cctv"), [cctv])
+        self.assertEqual(device_cut.match_hosts(hosts, "cut hikvision"), [cctv])
+        self.assertEqual(device_cut.resolve_target(hosts, "2")[0], cctv)
+        self.assertEqual(device_cut.resolve_target(hosts, "192.168.1.20")[0], cctv)
+        ip_only, err = device_cut.resolve_target(hosts, "192.168.1.50")
+        self.assertEqual((ip_only.ip, ip_only.mac, err), ("192.168.1.50", "unknown", None))
+        none, err = device_cut.resolve_target(hosts, "tidak-ada")
+        self.assertIsNone(none)
+        self.assertIn("Tidak ada perangkat", err or "")
+        none, err = device_cut.resolve_target(hosts, "9")
+        self.assertIsNone(none)
+        self.assertIn("di luar daftar", err or "")
+
+    def test_device_cut_arp_frames_and_active_cut_lifecycle(self) -> None:
+        import struct
+        iface, local_mac = "eth0", "aa:aa:aa:aa:aa:aa"
+        gw_ip, gw_mac = "192.168.1.1", "bb:bb:bb:bb:bb:bb"
+        tgt_ip, tgt_mac = "192.168.1.20", "cc:cc:cc:cc:cc:cc"
+        cutter = device_cut.ArpCutter(iface, local_mac, tgt_ip, tgt_mac, gw_ip, gw_mac)
+
+        def parse(frame: bytes) -> tuple[str, ...]:
+            mac = lambda b: ":".join(f"{x:02x}" for x in b)
+            self.assertEqual(frame[12:14], b"\x08\x06")
+            self.assertEqual(struct.unpack("!HHBBH", frame[14:22]), (1, 0x0800, 6, 4, 2))
+            import socket
+            return (
+                mac(frame[0:6]), mac(frame[6:12]), mac(frame[22:28]),
+                socket.inet_ntoa(frame[28:32]), mac(frame[32:38]),
+                socket.inet_ntoa(frame[38:42]),
+            )
+
+        to_target, to_gateway = cutter._poison_packets()
+        self.assertEqual(parse(to_target), (tgt_mac, local_mac, local_mac, gw_ip, tgt_mac, tgt_ip))
+        self.assertEqual(parse(to_gateway), (gw_mac, local_mac, local_mac, tgt_ip, gw_mac, gw_ip))
+        r_target, r_gateway = cutter._restore_packets()
+        self.assertEqual(parse(r_target), (tgt_mac, gw_mac, gw_mac, gw_ip, tgt_mac, tgt_ip))
+        self.assertEqual(parse(r_gateway), (gw_mac, tgt_mac, tgt_mac, tgt_ip, gw_mac, gw_ip))
+
+        class FakeCutter:
+            def __init__(self, *args, **kwargs):
+                self.args = args
+                self.started = False
+                self.stopped = False
+
+            def start(self):
+                self.started = True
+
+            def stop(self):
+                self.stopped = True
+
+        fake_gw_mac = {"192.168.1.1": gw_mac, "192.168.1.20": tgt_mac, "192.168.1.9": local_mac}
+        with mock.patch.object(device_cut, "ArpCutter", FakeCutter), \
+             mock.patch.object(device_cut, "_is_root", return_value=True), \
+             mock.patch.object(device_cut, "_iface_ipv4_cidr", return_value="192.168.1.9/24"), \
+             mock.patch.object(device_cut, "_iface_gateway", return_value=gw_ip), \
+             mock.patch.object(device_cut, "_iface_mac", return_value=local_mac), \
+             mock.patch.object(device_cut, "resolve_host_mac", side_effect=lambda ip, iface=None: fake_gw_mac.get(ip)):
+            device_cut.stop_cut()
+            c, err = device_cut.start_cut(tgt_ip, iface)
+            self.assertEqual(err, "")
+            self.assertIsInstance(c, FakeCutter)
+            self.assertTrue(c.started)
+            self.assertTrue(device_cut.has_active_cut())
+            self.assertEqual(device_cut.active_cuts()[0].target_ip, tgt_ip)
+            notes = device_cut.stop_cut(iface)
+            self.assertTrue(c.stopped)
+            self.assertFalse(device_cut.has_active_cut())
+            self.assertIn(tgt_ip, notes[0])
+
+            # Guard: gateway & diri sendiri ditolak
+            _, err = device_cut.start_cut(gw_ip, iface)
+            self.assertIn("gateway", err.lower())
+            _, err = device_cut.start_cut("192.168.1.9", iface)
+            self.assertIn("sendiri", err.lower())
+
+            # Cut kedua di interface sama otomatis memulihkan cut pertama
+            c1, _ = device_cut.start_cut(tgt_ip, iface)
+            c2, _ = device_cut.start_cut(tgt_ip, iface)
+            self.assertTrue(c1.stopped)
+            self.assertFalse(c2.stopped)
+            device_cut.stop_cut()
+
+            # Non-root ditolak
+        with mock.patch.object(device_cut, "_is_root", return_value=False):
+            c, err = device_cut.start_cut(tgt_ip, iface)
+        self.assertIsNone(c)
+        self.assertIn("root", err.lower())
+
+    def test_device_cut_nmap_scan_and_cli_flags(self) -> None:
+        hosts = [
+            device_cut.LanHost(ip="192.168.1.9", mac="aa:aa:aa:aa:aa:aa"),
+            device_cut.LanHost(ip="192.168.1.20", mac="28:57:be:aa:bb:cc", vendor="Hikvision"),
+        ]
+        with mock.patch.object(device_cut, "nmap_ping_scan", return_value=hosts), \
+             mock.patch.object(device_cut, "nmap_fingerprint_ports", return_value={"192.168.1.20": [80, 554]}), \
+             mock.patch.object(device_cut, "lookup_oui_vendor", return_value=None):
+            found = device_cut.scan_hosts(iface="eth0", subnet="192.168.1.0/24", local_ip="192.168.1.9")
+        self.assertEqual([h.ip for h in found], ["192.168.1.20"])
+        self.assertEqual(found[0].device, "CCTV/DVR (RTSP)")
+        self.assertEqual(found[0].ports, [80, 554])
+
+        parser = cli_main.build_arg_parser()
+        args = parser.parse_args(["--cut", "192.168.1.20", "--cut-iface", "eth0", "--cut-duration", "15"])
+        with mock.patch.object(device_cut, "run_device_cut", return_value=True) as mocked:
+            self.assertEqual(cli_main.run_cli_mode(args), 0)
+        self.assertEqual(mocked.call_args.kwargs, {"target_ip": "192.168.1.20", "duration": 15.0, "iface_name": "eth0"})
+
+        args_auto = parser.parse_args(["--cut"])
+        with mock.patch.object(device_cut, "run_device_cut", return_value=True) as mocked_auto:
+            self.assertEqual(cli_main.run_cli_mode(args_auto), 0)
+        self.assertIsNone(mocked_auto.call_args.kwargs.get("target_ip"))
+        self.assertFalse(mocked_auto.call_args.args[0].non_interactive)
+
 
 
 if __name__ == "__main__":

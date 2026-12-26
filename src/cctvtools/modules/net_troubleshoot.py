@@ -192,6 +192,24 @@ def run_ip_conflict_check(session: SessionState) -> None:
         session=session,
     )
 
+    if conflicts and not session.non_interactive:
+        first_ip = sorted(conflicts.keys(), key=ip_sort_key)[0]
+        try:
+            if prompt_confirm(
+                "Jalankan Device Cut (Modul 31) untuk memutus perangkat yang bentrok? "
+                f"(contoh target: {first_ip})",
+                default=False,
+            ):
+                from cctvtools.modules import device_cut
+
+                target = prompt_text(
+                    "Target cut [Nomor/IP/nama/vendor] atau `cut <target>`",
+                    default=first_ip,
+                )
+                device_cut.run_device_cut(session, target_ip=target, iface_name=iface.name)
+        except (EOFError, KeyboardInterrupt):
+            console.print("[dim]Tindak lanjut cut dilewati.[/dim]")
+
 
 def _detect_arp_duplicates(iface_name: str, target_ips: list[str]) -> dict[str, set[str]]:
     """Kirim beberapa putaran ARP request & tangkap semua balasan unik per IP."""

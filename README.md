@@ -6,23 +6,23 @@ Dirancang khusus untuk kebutuhan lapangan:
 - **Auto-elevate `sudo`** untuk pemindaian Layer 2 / ARP / `ethtool` / `tc` / `nftables` (tetap menulis laporan dengan kepemilikan user asli, bukan `root`).
 - **Header Topologi Real-time** yang otomatis mendeteksi interface aktif, IP/subnet laptop, gateway default, indikasi VLAN, serta ringkasan cache sesi.
 - **Berbagi Cache Sesi Antar-Modul:** Hasil scan dari Modul 2/3/5/17/27 otomatis dapat dipakai langsung oleh modul pemeriksaan RTSP, audit keamanan, NTP, kalkulator NVR, IP plan, maupun AI Advisor tanpa input ulang IP.
-- **Safety Cleanup Otomatis saat Keluar (`[0]`):** Menawarkan pemulihan 1 klik apabila masih ada IP sementara (Modul 1), entri ARP statis (Modul 29), atau aturan Gateway Lab (Modul 30) yang aktif.
+- **Safety Cleanup Otomatis saat Keluar (`[0]`):** Menawarkan pemulihan 1 klik apabila masih ada IP sementara (Modul 1), entri ARP statis (Modul 29), cut ARP aktif (Modul 31), atau aturan Gateway Lab (Modul 30) yang aktif.
 
 ---
 
-## Ringkasan Kategori Menu (1–30)
+## Ringkasan Kategori Menu (1–31)
 
 | Kategori | Nomor Modul |
 | --- | --- |
 | **[A] Deteksi Segmen & Pemetaan IP** | `[1]`, `[2]`, `[3]`, `[4]`, `[25]`, `[27]` |
 | **[B] Troubleshooting CCTV** | `[5]`, `[6]`, `[17]`, `[18]`, `[23]` |
 | **[C] Troubleshooting Jaringan & Fisik Kabel** | `[7]`, `[8]`, `[9]`, `[10]`, `[19]`, `[24]`, `[28]` |
-| **[D] Audit Keamanan & Hardening Jaringan** | `[11]`, `[12]`, `[13]`, `[14]`, `[15]`, `[16]`, `[29]`, `[30]` |
+| **[D] Audit Keamanan & Hardening Jaringan** | `[11]`, `[12]`, `[13]`, `[14]`, `[15]`, `[16]`, `[29]`, `[30]`, `[31]` |
 | **[E] Perencanaan, Serah Terima & AI** | `[20]`, `[21]`, `[22]`, `[26]` |
 
 ---
 
-## Penjelasan Detail Setiap Tool (Nomor 1–30)
+## Penjelasan Detail Setiap Tool (Nomor 1–31)
 
 ### `[1]` Blind Segment Sniffer, Preset Pabrik & Auto-Sync IP `[A]`
 - **Fungsi:** Mengetahui segmen IP jaringan/kamera asing tanpa perlu menebak subnet terlebih dahulu, menyuntikkan IP laptop agar satu segmen dengan kamera baru, lalu memulihkan konfigurasi semula setelah selesai.
@@ -240,6 +240,17 @@ Dirancang khusus untuk kebutuhan lapangan:
   - **`[4]` Lihat Aturan Firewall & QoS Aktif:** Menampilkan isi tabel `inet cctvtools_lab` serta `tc class/filter` yang sedang aktif.
   - **`[5]` Reset / Cleanup 1 Klik:** Menghapus bersih tabel `inet cctvtools_lab`, qdisc `tc` pada interface terkait, dan mengembalikan nilai `ip_forward` semula (juga otomatis ditawarkan saat keluar menu `[0]`).
 
+### `[31]` Device Cut (ARP Spoof) + Auto-Restore `[D]`
+- **Fungsi:** Memutus akses jaringan sementara satu perangkat (CCTV, HP, PC, NVR) ala **Netcut** lewat ARP spoofing, lengkap dengan scan nmap + identifikasi perangkat agar tidak salah target. Cocok untuk kasus IP conflict / CCTV yang harus dimatikan sementara.
+- **Kebutuhan:** root (`sudo`), raw socket `AF_PACKET` (Linux), `nmap`, `ip`, `nmcli` | **CLI Cepat:** `cctvtools --cut [TARGET] [--cut-iface IFACE] [--cut-duration DETIK]`.
+- **Detail Alur & Cara Kerja:**
+  - **Layar Awal Status Koneksi:** Menampilkan panel **Wi-Fi** (SSID, signal bar + dBm, security, speed, interface, MAC, IP, gateway, subnet) dan **LAN / Ethernet** (link speed, interface, MAC, IP, gateway, subnet), lalu menu `[1] Wi-Fi`, `[2] LAN`, `[r]` refresh, `[q]` keluar.
+  - **Scan Perangkat (nmap):** `nmap -sn -T4` (XML) untuk host hidup, dilanjutkan scan port umum (RTSP 554/8554, DVR Dahua 37777, Xiongmai 34567, web, SMB, SSH, RDP, dll) → kolom `#`, `IP`, `MAC`, `Host`, `Vendor`, `Perangkat`, `Port`. Perangkat CCTV tampil sebagai `CCTV/DVR (RTSP)`.
+  - **Pilih Target Aman:** ketik nomor, IP, nama/vendor/tipe (`cctv`, `hikvision`, `xiaomi`), atau awalan `cut <target>`; bila cocok lebih dari satu perangkat, kandidat ditampilkan dan diminta lebih spesifik.
+  - **Cut & Pulihkan Otomatis:** Mengirim ARP balasan palsu ke target ("gateway ada di MAC laptop") dan ke gateway ("target ada di MAC laptop") tiap detik; `Enter` / `Ctrl+C` / durasi habis / keluar aplikasi memicu pengiriman ARP asli kembali. Target menolak di-cut bila itu gateway atau laptop sendiri.
+  - **Cut Non-blocking di GUI:** Aksi `Cut Target` menyalakan poisoning di background; pulihkan dengan aksi `Restore ARP`, isi `Auto-Restore (dtk, 0=manual)`, atau otomatis saat aplikasi ditutup. CLI `--cut TARGET --cut-duration N` memulihkan ARP setelah N detik.
+  - **Tindak Lanjut Modul 7:** Setelah Deteksi IP Conflict menemukan duplikat, CLI menawarkan langsung menjalankan Device Cut untuk perangkat yang bentrok.
+
 ---
 
 ## Instalasi di Arch Linux
@@ -296,10 +307,12 @@ cctvtools --compare-baseline gudang_a
 cctvtools --lan-id 192.168.1.0/24
 cctvtools --watch-lan 192.168.1.0/24
 cctvtools --arp-guard enp3s0
+cctvtools --cut                         # alur interaktif status koneksi → scan → cut
+cctvtools --cut 192.168.1.20 --cut-duration 30   # cut langsung 30 detik lalu pulihkan
 cctvtools --check-deps
 cctvtools --version
 ```
-Flag `--quick`, `--deep`, `--lan-id`, dan `--watch-lan` dapat dipanggil tanpa argumen `CIDR` untuk otomatis memakai subnet lokal aktif; flag `--onvif`, `--vendor`, `--cable`, dan `--arp-guard` juga dapat dipanggil tanpa nama `IFACE` untuk memilih interface aktif secara otomatis. Tambahkan `--export csv` atau `--export txt` untuk langsung mengekspor laporan di mode CLI.
+Flag `--cut` tanpa target membuka alur interaktif Modul 31; `--cut <IP/nama/vendor>` langsung cut (opsional `--cut-iface` & `--cut-duration`, 0 = tunggu Enter/Ctrl+C). Flag `--quick`, `--deep`, `--lan-id`, dan `--watch-lan` dapat dipanggil tanpa argumen `CIDR` untuk otomatis memakai subnet lokal aktif; flag `--onvif`, `--vendor`, `--cable`, dan `--arp-guard` juga dapat dipanggil tanpa nama `IFACE` untuk memilih interface aktif secara otomatis. Tambahkan `--export csv` atau `--export txt` untuk langsung mengekspor laporan di mode CLI.
 
 ---
 

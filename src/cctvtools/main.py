@@ -1,4 +1,4 @@
-"""Entry point utama CLI cctvtools: auto-sudo, CLI flags, header topologi & menu 1-30."""
+"""Entry point utama CLI cctvtools: auto-sudo, CLI flags, header topologi & menu 1-31."""
 
 from __future__ import annotations
 
@@ -15,6 +15,7 @@ from cctvtools import __version__
 from cctvtools.modules import (
     ai_advisor,
     cctv_troubleshoot,
+    device_cut,
     ip_scanner,
     lab_gateway,
     lan_monitor,
@@ -72,6 +73,7 @@ MENU_DISPATCH: dict[int, ModuleRunner] = {
     28: lan_monitor.run_live_lan_watcher,
     29: lan_monitor.run_arp_guard,
     30: lab_gateway.run_module,
+    31: device_cut.run_module,
 }
 
 
@@ -152,6 +154,29 @@ def build_arg_parser() -> argparse.ArgumentParser:
         const="__AUTO__",
         metavar="IFACE",
         help="Pantau anomali ARP spoofing secara pasif pada interface (opsional IFACE).",
+    )
+    parser.add_argument(
+        "--cut",
+        nargs="?",
+        const="__AUTO__",
+        metavar="TARGET",
+        help=(
+            "Modul 31 Device Cut (ARP spoof): tanpa TARGET = alur status koneksi + scan & cut interaktif; "
+            "TARGET = IP / nomor / nama / vendor (`cut cctv`) untuk langsung cut."
+        ),
+    )
+    parser.add_argument(
+        "--cut-iface",
+        metavar="IFACE",
+        default=None,
+        help="Paksa interface untuk --cut (default: interface rute aktif).",
+    )
+    parser.add_argument(
+        "--cut-duration",
+        type=float,
+        default=0.0,
+        metavar="DETIK",
+        help="Durasi cut otomatis sebelum ARP dipulihkan pada --cut TARGET (0 = tunggu Enter/Ctrl+C).",
     )
     parser.add_argument(
         "--export",
@@ -243,7 +268,7 @@ def render_topology_header(session: SessionState) -> None:
 
 
 def render_main_menu() -> None:
-    """Tampilkan daftar menu bernomor 1-30 dalam 5 kategori + 0 keluar."""
+    """Tampilkan daftar menu bernomor 1-31 dalam 5 kategori + 0 keluar."""
     table = Table(box=box.ROUNDED, show_header=False, expand=True, border_style="blue")
     table.add_column("Kiri", ratio=1)
     table.add_column("Kanan", ratio=1)
@@ -284,6 +309,7 @@ def render_main_menu() -> None:
         "  [cyan][16][/cyan] Cek Segmentasi / Isolasi Jaringan\n"
         "  [cyan][29][/cyan] ARP Guard / Anti-Spoof Defender (Pasif & ARP Statis)\n"
         "  [cyan][30][/cyan] Gateway Lab: Firewall & QoS Lokal (nftables / tc)\n"
+        "  [cyan][31][/cyan] Device Cut (ARP Spoof) + Auto-Restore\n"
         "\n"
         "[bold cyan][E] Perencanaan, Serah Terima & AI[/bold cyan]\n"
         "  [cyan][20][/cyan] Kalkulator Storage HDD & Bandwidth NVR\n"
@@ -334,6 +360,7 @@ def run_cli_mode(args: argparse.Namespace) -> Optional[int]:
             args.lan_id is not None,
             args.watch_lan is not None,
             args.arp_guard is not None,
+            args.cut is not None,
         ]
     )
     if not has_action:
@@ -374,6 +401,19 @@ def run_cli_mode(args: argparse.Namespace) -> Optional[int]:
         if args.arp_guard is not None:
             lan_monitor.run_arp_guard(session, iface_name=args.arp_guard)
             return 0
+        if args.cut is not None:
+            duration = args.cut_duration if args.cut_duration and args.cut_duration > 0 else None
+            if args.cut == "__AUTO__":
+                interactive_session = SessionState(auto_export_fmt=args.export)
+                device_cut.run_device_cut(interactive_session, iface_name=args.cut_iface)
+            else:
+                device_cut.run_device_cut(
+                    session,
+                    target_ip=args.cut,
+                    duration=duration,
+                    iface_name=args.cut_iface,
+                )
+            return 0
     except KeyboardInterrupt:
         console.print("\n[yellow]Eksekusi dibatalkan oleh pengguna (Ctrl+C).[/yellow]")
         return 130
@@ -391,7 +431,7 @@ def run_interactive_loop() -> None:
         render_main_menu()
 
         try:
-            raw = prompt_text("Pilih nomor menu (0–30)")
+            raw = prompt_text("Pilih nomor menu (0–31)")
         except KeyboardInterrupt:
             console.print("\n[yellow]Gunakan pilihan 0 untuk keluar.[/yellow]")
             continue
@@ -399,7 +439,7 @@ def run_interactive_loop() -> None:
             break
 
         if not raw.isdigit():
-            console.print("[red]Masukkan angka menu yang valid (0–30).[/red]")
+            console.print("[red]Masukkan angka menu yang valid (0–31).[/red]")
             continue
 
         choice = int(raw)
@@ -432,7 +472,7 @@ def run_interactive_loop() -> None:
 
         runner = MENU_DISPATCH.get(choice)
         if runner is None:
-            console.print("[red]Menu tidak ditemukan. Pilih 0 sampai 30.[/red]")
+            console.print("[red]Menu tidak ditemukan. Pilih 0 sampai 31.[/red]")
             continue
 
         try:
